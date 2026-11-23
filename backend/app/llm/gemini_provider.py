@@ -12,7 +12,15 @@ from google.genai import types
 from google.genai import errors
 
 from app.core.config import settings
-from app.llm.base import BaseLLMProvider, GenerationResult
+from app.llm.base import (
+    BaseLLMProvider,
+    GenerationEvent,
+    GenerationOutcome,
+    GenerationResult,
+    GenerationTerminal,
+    GenerationUsage,
+    TextDelta,
+)
 from app.llm.exceptions import (
     LLMAuthenticationError,
     LLMConfigurationError,
@@ -260,6 +268,175 @@ class GeminiProvider(BaseLLMProvider):
         if reason_name in {"SAFETY", "RECITATION"}:
             return "blocked"
         return "unverified"
+
+    @staticmethod
+    def _normalize_reason(reason) -> str | None:
+        if reason is None:
+            return None
+        value = getattr(reason, "name", None) or str(reason).rsplit(".", 1)[-1]
+        return str(value).upper()
+
+    def _event_failure(self, exc: Exception) -> GenerationTerminal:
+        """Build a failed event without exposing provider messages or output."""
+        mapped = exc
+        try:
+            mapped = self._map_error(exc)
+            error_type = type(mapped).__name__
+        except Exception:
+            error_type = type(exc).__name__
+        if not error_type.isidentifier():
+            error_type = "ProviderError"
+
+        error_code = getattr(exc, "code", None)
+        response = getattr(exc, "response", None)
+        if not isinstance(error_code, int):
+            error_code = getattr(response, "status_code", None)
+        if not isinstance(error_code, int):
+            try:
+                error_code = self._diagnostic(exc).get("http_status")
+            except Exception:
+                error_code = None
+        if not isinstance(error_code, int):
+            details = getattr(mapped, "details", None)
+            if isinstance(details, dict):
+                error_code = details.get("http_status")
+        if not isinstance(error_code, int) or not 100 <= error_code <= 599:
+            error_code = None
+        return GenerationTerminal(
+            status=GenerationOutcome.FAILED,
+            error_type=error_type,
+            error_code=error_code,
+        )
+
+    async def generate_events(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        **kwargs,
+    ) -> AsyncIterator[GenerationEvent]:
+        """Yield Gemini text and one terminal event as the SDK stream progresses."""
+        iterator = None
+        close_target = None
+        terminal = None
+        cancelled = False
+        consumer_closing = False
+        try:
+            config = self._build_config(system_instruction=system_instruction, **kwargs)
+            finish_reason = None
+            prompt_block_reason = None
+            candidate_count = None
+            usage = None
+            model_version = None
+            response_id = None
+            has_candidate = False
+
+            async with asyncio.timeout(settings.LLM_STREAMING_TIMEOUT_SECONDS):
+                stream = await self._client.aio.models.generate_content_stream(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                iterator = stream.__aiter__()
+                close_target = (
+                    iterator if callable(getattr(iterator, "aclose", None)) else stream
+                )
+
+                async for response in iterator:
+                    # Prompt feedback is present on the first response when the
+                    # prompt is blocked and no candidates were generated.
+                    prompt_feedback = getattr(response, "prompt_feedback", None)
+                    block_reason = self._normalize_reason(
+                        getattr(prompt_feedback, "block_reason", None)
+                    ) if prompt_feedback is not None else None
+                    if block_reason and block_reason != "BLOCKED_REASON_UNSPECIFIED":
+                        prompt_block_reason = block_reason
+
+                    candidates = getattr(response, "candidates", None)
+                    if candidates is not None:
+                        candidate_count = len(candidates)
+                    if candidates:
+                        has_candidate = True
+                        candidate_reason = getattr(candidates[0], "finish_reason", None)
+                        normalized_finish = self._normalize_reason(candidate_reason)
+                        if normalized_finish and normalized_finish != "FINISH_REASON_UNSPECIFIED":
+                            finish_reason = normalized_finish
+
+                    usage_snapshot = getattr(response, "usage_metadata", None)
+                    if usage_snapshot is not None:
+                        usage = GenerationUsage(
+                            input_tokens=getattr(usage_snapshot, "prompt_token_count", None),
+                            output_tokens=getattr(usage_snapshot, "candidates_token_count", None),
+                            total_tokens=getattr(usage_snapshot, "total_token_count", None),
+                            thoughts_tokens=getattr(usage_snapshot, "thoughts_token_count", None),
+                        )
+
+                    model_version = getattr(response, "model_version", None) or model_version
+                    response_id = getattr(response, "response_id", None) or response_id
+
+                    # The SDK's response.text concatenates eligible text parts
+                    # from the first candidate and omits thought/non-text parts.
+                    text = response.text
+                    if text:
+                        yield TextDelta(text=text)
+
+            policy_blocked_reasons = {
+                "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT",
+                "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION",
+            }
+            if prompt_block_reason is not None:
+                outcome = GenerationOutcome.BLOCKED
+                # GenerationTerminal has no separate prompt-feedback field;
+                # preserve the prompt block reason in its supported slot.
+                finish_reason = prompt_block_reason
+            elif finish_reason == "STOP" and has_candidate:
+                outcome = GenerationOutcome.COMPLETED
+            elif finish_reason == "MAX_TOKENS":
+                outcome = GenerationOutcome.INCOMPLETE
+            elif finish_reason in policy_blocked_reasons:
+                outcome = GenerationOutcome.BLOCKED
+            else:
+                outcome = GenerationOutcome.UNVERIFIED
+
+            terminal = GenerationTerminal(
+                status=outcome,
+                finish_reason=finish_reason,
+                candidate_count=candidate_count,
+                usage=usage,
+                model_version=model_version,
+                response_id=response_id,
+            )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except GeneratorExit:
+            consumer_closing = True
+            raise
+        except Exception as exc:
+            terminal = self._event_failure(exc)
+        finally:
+            if close_target is not None:
+                try:
+                    close = getattr(close_target, "aclose", None)
+                    if callable(close):
+                        await close()
+                except asyncio.CancelledError:
+                    # Cancellation during cleanup takes precedence over any
+                    # terminal that has not yet been yielded.
+                    raise
+                except Exception as cleanup_error:
+                    # Keep an existing provider failure or cancellation as
+                    # the primary result. A cleanup failure after otherwise
+                    # normal completion must never leave a success terminal.
+                    if cancelled or consumer_closing or (
+                        terminal is not None
+                        and terminal.status == GenerationOutcome.FAILED
+                    ):
+                        pass
+                    else:
+                        terminal = self._event_failure(cleanup_error)
+
+        if terminal is not None:
+            yield terminal
 
     @staticmethod
     def _is_stream_interruption(exc: Exception, diagnostic: dict) -> bool:
