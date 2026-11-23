@@ -1,5 +1,6 @@
 import logging
 import json
+from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 from fastapi import Depends, HTTPException, status
 from sqlalchemy import event, text
@@ -12,6 +13,11 @@ logger = logging.getLogger(__name__)
 
 engine = None
 AsyncSessionLocal = None
+ServiceRoleAsyncSessionLocal = None
+
+
+class _ServiceRoleSyncSession(Session):
+    """Marker class reserved for backend-owned service-role transactions."""
 
 
 @event.listens_for(Session, "after_begin")
@@ -21,6 +27,22 @@ def _apply_rls_context(session: Session, transaction, connection) -> None:
     SET LOCAL is transaction-scoped, so it is reapplied after service commits and
     cannot leak a user's identity through a pooled connection to another request.
     """
+    if isinstance(session, _ServiceRoleSyncSession):
+        user_id = session.info.get("_verified_user_id")
+        claims = {"role": "service_role", "aud": "service_role"}
+        if user_id is not None:
+            claims["sub"] = str(user_id)
+        connection.exec_driver_sql("SET LOCAL ROLE service_role")
+        connection.execute(
+            text("SELECT set_config('request.jwt.claims', :claims, true)"),
+            {"claims": json.dumps(claims)},
+        )
+        connection.execute(
+            text("SELECT set_config('request.jwt.claim.sub', :user_id, true)"),
+            {"user_id": str(user_id) if user_id is not None else ""},
+        )
+        return
+
     user_id = session.info.get("rls_user_id")
     claims = {"role": "authenticated", "aud": "authenticated"}
     if user_id is not None:
@@ -55,6 +77,14 @@ if settings.resolved_database_url:
             autoflush=False,
             expire_on_commit=False,
         )
+        ServiceRoleAsyncSessionLocal = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            sync_session_class=_ServiceRoleSyncSession,
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+        )
     except Exception as e:
         logger.warning("Failed to initialize database engine: %s", e)
 
@@ -81,3 +111,35 @@ async def get_db(
             raise
         finally:
             await session.close()
+
+
+@asynccontextmanager
+async def service_role_session(
+    *, verified_user: AuthenticatedUser | None = None,
+) -> AsyncGenerator[AsyncSession, None]:
+    """Open an internal service-role session for trusted RPCs.
+
+    Acceptance callers must pass the AuthenticatedUser returned by the verified
+    auth dependency, never a user ID read from request data. Worker sessions omit
+    the subject and use service_role claims only.
+    """
+    if ServiceRoleAsyncSessionLocal is None:
+        raise RuntimeError("Service-role database session is not configured")
+
+    async with ServiceRoleAsyncSessionLocal() as session:
+        session.sync_session.info["_backend_service_role_session"] = True
+        session.sync_session.info["_verified_user_id"] = verified_user.id if verified_user else None
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            await session.close()
+
+
+def is_service_role_session(session: AsyncSession) -> bool:
+    """Return whether a session came from the internal service-role factory."""
+    return isinstance(session.sync_session, _ServiceRoleSyncSession) and bool(
+        session.sync_session.info.get("_backend_service_role_session")
+    )

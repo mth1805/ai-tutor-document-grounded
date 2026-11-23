@@ -1,9 +1,13 @@
 import copy
+import inspect
 import uuid
 from types import SimpleNamespace
 
 import pytest
+from unittest.mock import AsyncMock
 
+from app.core.security import AuthenticatedUser
+from app.db.session import _ServiceRoleSyncSession
 from app.services import chat_generation_context as context
 from app.services.document_summary_service import DocumentSummaryService, _SummarySegment
 
@@ -286,6 +290,75 @@ def test_generation_path_prompt_and_output_limits_follow_runtime_config(monkeypa
     monkeypatch.setattr(context.settings, "CHAT_MAX_OUTPUT_TOKENS", 100)
     with pytest.raises(context.SnapshotPreparationError, match="output budget"):
         context.prepare_snapshot(_snapshot())
+
+
+@pytest.mark.asyncio
+async def test_acceptance_uses_verified_user_and_service_role_session_only():
+    user = AuthenticatedUser(id=uuid.uuid4())
+    payload = _snapshot()
+    prepared = context.prepare_snapshot(payload)
+    workspace_id = uuid.UUID(payload["workspace_id"])
+    document_id = uuid.UUID(payload["selected_document_ids"][0])
+    content = payload["original_request"]
+    mode = payload["normalized_mode"]
+    fingerprint = context.request_fingerprint(
+        content=content, mode=mode, workspace_id=workspace_id,
+        document_id=document_id, active_document_id=None,
+    )
+    row = {"generation_id": uuid.uuid4(), "state": "queued", "user_message_id": uuid.uuid4(), "reused": False}
+    result = SimpleNamespace(mappings=lambda: SimpleNamespace(one=lambda: row))
+    sync_session = _ServiceRoleSyncSession()
+    sync_session.info.update({"_backend_service_role_session": True, "_verified_user_id": user.id})
+    db = SimpleNamespace(
+        sync_session=sync_session, execute=AsyncMock(return_value=result),
+        commit=AsyncMock(), rollback=AsyncMock(),
+    )
+
+    accepted = await context.accept_generation_snapshot(
+        db, generation_id=uuid.uuid4(), conversation_id=uuid.uuid4(), current_user=user,
+        expected_conversation_version=0, fingerprint=fingerprint, content=content,
+        normalized_mode=mode, workspace_id=workspace_id, document_id=document_id,
+        active_document_id=None, prepared=prepared,
+    )
+
+    assert accepted == row
+    params = db.execute.await_args.args[1]
+    assert params["user_id"] == user.id
+    assert "user_id" not in inspect.signature(context.accept_generation_snapshot).parameters
+    db.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acceptance_rejects_an_authenticated_session_before_rpc():
+    db = SimpleNamespace(sync_session=SimpleNamespace(info={}), execute=AsyncMock())
+
+    with pytest.raises(PermissionError, match="service-role session"):
+        await context.accept_generation_snapshot(
+            db, generation_id=uuid.uuid4(), conversation_id=uuid.uuid4(),
+            current_user=AuthenticatedUser(id=uuid.uuid4()), expected_conversation_version=0,
+            fingerprint="0" * 64, content="request", normalized_mode="Detailed Guidance",
+            workspace_id=None, document_id=None, active_document_id=None, prepared=None,
+        )
+    db.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_acceptance_rejects_user_different_from_verified_session_subject():
+    sync_session = _ServiceRoleSyncSession()
+    sync_session.info.update({
+        "_backend_service_role_session": True,
+        "_verified_user_id": uuid.uuid4(),
+    })
+    db = SimpleNamespace(sync_session=sync_session, execute=AsyncMock())
+
+    with pytest.raises(PermissionError, match="not bound to the verified user"):
+        await context.accept_generation_snapshot(
+            db, generation_id=uuid.uuid4(), conversation_id=uuid.uuid4(),
+            current_user=AuthenticatedUser(id=uuid.uuid4()), expected_conversation_version=0,
+            fingerprint="0" * 64, content="request", normalized_mode="Detailed Guidance",
+            workspace_id=None, document_id=None, active_document_id=None, prepared=None,
+        )
+    db.execute.assert_not_awaited()
 
 
 def test_web_result_count_uses_configured_provider_and_surface_caps(monkeypatch):

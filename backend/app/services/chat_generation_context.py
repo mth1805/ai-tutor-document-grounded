@@ -16,6 +16,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.security import AuthenticatedUser
+from app.db.session import is_service_role_session
 from app.services.ingestion.chunker import StructureAwareChunker
 
 
@@ -433,7 +435,7 @@ async def accept_generation_snapshot(
     *,
     generation_id: uuid.UUID,
     conversation_id: uuid.UUID,
-    user_id: uuid.UUID,
+    current_user: AuthenticatedUser,
     expected_conversation_version: int,
     fingerprint: str,
     content: str,
@@ -443,7 +445,18 @@ async def accept_generation_snapshot(
     active_document_id: uuid.UUID | None,
     prepared: PreparedSnapshot,
 ) -> dict[str, Any]:
-    """Create message, run, initial checkpoint, and snapshot in one DB transaction."""
+    """Atomically accept a snapshot using a verified identity and service-role session.
+
+    ``current_user`` must come from the backend's verified auth dependency. This
+    service intentionally has no free-form user_id parameter, and rejects the
+    ordinary authenticated/RLS session path.
+    """
+    if not is_service_role_session(db):
+        raise PermissionError("Snapshot acceptance requires the backend service-role session")
+    user_id = current_user.id
+    if db.sync_session.info.get("_verified_user_id") != user_id:
+        raise PermissionError("Service-role session is not bound to the verified user")
+
     canonical_snapshot = canonical_json_bytes(prepared.payload).decode("utf-8")
     if hashlib.sha256(canonical_snapshot.encode("utf-8")).hexdigest() != prepared.context_hash:
         raise SnapshotPreparationError("Prepared snapshot hash does not match its canonical JSON")
