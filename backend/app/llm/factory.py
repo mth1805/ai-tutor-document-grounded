@@ -6,6 +6,7 @@ from app.llm.base import BaseLLMProvider
 from app.llm.gemini_provider import GeminiProvider
 from app.llm.mock_provider import MockLLMProvider
 from app.llm.exceptions import LLMConfigurationError
+from app.llm.generation_config import GenerationConfiguration
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,53 @@ def get_llm_provider() -> BaseLLMProvider:
         return _LLM_PROVIDER_INSTANCE
 
     raise LLMConfigurationError(f"Unsupported LLM_PROVIDER: '{provider_name}'. Must be 'gemini' or 'mock'.")
+
+
+def capture_generation_configuration(
+    provider: BaseLLMProvider,
+    *,
+    max_output_tokens: int,
+) -> GenerationConfiguration:
+    """Capture the effective supported settings from the trusted provider instance."""
+    if isinstance(provider, GeminiProvider):
+        values = {
+            "provider": "gemini",
+            "model": provider.model_name,
+            "thinking_level": provider.thinking_level,
+        }
+    elif isinstance(provider, MockLLMProvider):
+        values = {"provider": "mock", "model": "mock", "thinking_level": None}
+    else:
+        raise LLMConfigurationError("The active provider cannot be represented by generation config v1")
+
+    try:
+        return GenerationConfiguration(
+            **values,
+            generation_parameters={"max_output_tokens": max_output_tokens},
+        )
+    except (TypeError, ValueError) as exc:
+        raise LLMConfigurationError("The active provider configuration is invalid") from exc
+
+
+def get_llm_provider_for_generation(
+    generation_config: GenerationConfiguration,
+) -> BaseLLMProvider:
+    """Construct a provider from immutable snapshot settings without model-setting fallback."""
+    if not isinstance(generation_config, GenerationConfiguration):
+        raise LLMConfigurationError("A validated immutable generation configuration is required")
+
+    if generation_config.provider == "mock":
+        return MockLLMProvider()
+    if generation_config.provider == "gemini":
+        if not settings.GEMINI_API_KEY or not settings.GEMINI_API_KEY.strip():
+            raise LLMConfigurationError("Gemini credentials are not configured")
+        return GeminiProvider(
+            api_key=settings.GEMINI_API_KEY,
+            model_name=generation_config.model,
+            max_output_tokens=generation_config.generation_parameters.max_output_tokens,
+            thinking_level=generation_config.thinking_level,
+        )
+    raise LLMConfigurationError("Unsupported immutable generation provider")
 
 
 def set_llm_provider(provider: Optional[BaseLLMProvider]) -> None:

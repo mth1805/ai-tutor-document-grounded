@@ -50,6 +50,7 @@ export function ChatArea() {
   const [inputValue, setInputValue] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
   const [generationStatus, setGenerationStatus] = useState<string | null>(null);
+  const [activeGenerationId, setActiveGenerationId] = useState<string | null>(null);
   const [isCreatingConv, setIsCreatingConv] = useState(false);
 
   // Pedagogical Chat Mode
@@ -145,6 +146,9 @@ export function ChatArea() {
         },
         token,
         {
+          onGenerationId: (genId) => {
+            setActiveGenerationId(genId);
+          },
           onStatus: (_status, message) => {
             setGenerationStatus(message || "Analyzing documents...");
           },
@@ -201,16 +205,23 @@ export function ChatArea() {
     } finally {
       setIsGenerating(false);
       setGenerationStatus(null);
+      setActiveGenerationId(null);
       abortControllerRef.current = null;
     }
   };
 
   // Stop Generation handler
   const handleStopGenerating = () => {
+    if (activeGenerationId && conversationId && token) {
+      apiClient.cancelChatGeneration(conversationId, activeGenerationId, token).catch((err) => {
+        console.warn("Failed to request generation cancellation on server", err);
+      });
+    }
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       setIsGenerating(false);
       setGenerationStatus(null);
+      setActiveGenerationId(null);
       abortControllerRef.current = null;
     }
   };

@@ -102,6 +102,7 @@ class GeminiProvider(BaseLLMProvider):
         api_key: Optional[str] = None,
         model_name: Optional[str] = None,
         max_output_tokens: Optional[int] = None,
+        thinking_level: Optional[str] = None,
     ):
         resolved_key = api_key or settings.GEMINI_API_KEY
         if not resolved_key or not resolved_key.strip():
@@ -115,7 +116,7 @@ class GeminiProvider(BaseLLMProvider):
             if max_output_tokens is not None
             else settings.LLM_MAX_OUTPUT_TOKENS
         )
-        self.thinking_level = settings.GEMINI_THINKING_LEVEL
+        self.thinking_level = thinking_level or settings.GEMINI_THINKING_LEVEL
 
         # Reuse single client across requests (avoids recreating heavyweight client per request)
         self._client = genai.Client(api_key=self.api_key)

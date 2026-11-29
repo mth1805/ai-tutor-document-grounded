@@ -24,6 +24,8 @@ MIGRATIONS = (
     "20261122150000_harden_chat_generation_worker_fencing.sql",
     "20261122170000_add_immutable_chat_generation_context_snapshots.sql",
     "20261123120000_restrict_chat_generation_acceptance_and_add_worker_status.sql",
+    "20261124120000_version_immutable_generation_configuration.sql",
+    "20261125120000_add_get_due_queued_chat_generations.sql",
 )
 
 
@@ -37,7 +39,18 @@ def _generation_snapshot(content: str, mode: str = "Detailed Guidance") -> dict:
         "resolved_document_references": {},
         "generation_path": "document",
         "system_instruction": "Captured system instruction",
-        "prompt_plan": [{"stage": "final", "prompt": "Captured prompt", "max_output_tokens": 8192}],
+        "snapshot_schema_version": 2,
+        "prompt_plan": [{
+            "stage": "final", "prompt": "Captured prompt",
+            "source_indices": [], "group_index": None, "estimated_input_tokens": None,
+            "generation_config": {
+                "generation_config_version": 1,
+                "provider": "gemini",
+                "model": "gemini-test-model",
+                "thinking_level": "medium",
+                "generation_parameters": {"max_output_tokens": 8192},
+            },
+        }],
         "evidence": [],
         "routing_decisions": {},
         "citation_sources": [],
@@ -46,6 +59,20 @@ def _generation_snapshot(content: str, mode: str = "Detailed Guidance") -> dict:
         "whole_document_source_chunks": [],
         "whole_document_summary_plan": None,
     }
+
+
+def test_worker_generation_snapshot_fixture_is_valid_and_hash_stable():
+    from app.services.chat_generation_context import canonical_json_bytes, verify_snapshot_for_execution
+
+    payload = _generation_snapshot("worker snapshot fixture validation")
+    canonical = canonical_json_bytes(payload)
+    snapshot = verify_snapshot_for_execution(payload, hashlib.sha256(canonical).hexdigest(), 2)
+
+    assert len(snapshot.prompt_plan) == 1
+    assert snapshot.prompt_plan[0].prompt == "Captured prompt"
+    assert snapshot.prompt_plan[0].generation_config.provider == "gemini"
+    assert snapshot.prompt_plan[0].generation_config.model == "gemini-test-model"
+    assert snapshot.prompt_plan[0].max_output_tokens == 8192
 
 
 async def _as_role(connection, role: str, user_id: uuid.UUID | None = None) -> None:
@@ -87,7 +114,7 @@ async def _create_generation(connection, schema: str, *, generation_id, conversa
     result = (await connection.execute(text(f"""
         SELECT * FROM "{schema}".create_chat_generation_with_snapshot(
             :generation_id, :conversation_id, :user_id, :expected_version,
-            :fingerprint, :content, :mode, NULL, NULL, NULL, 1::smallint,
+            :fingerprint, :content, :mode, NULL, NULL, NULL, 2::smallint,
             CAST(:snapshot AS jsonb), :context_hash, :canonical_snapshot, :canonical_request
         )
     """), {
@@ -218,6 +245,332 @@ async def _start_competing_rpc(engine, application_name: str, sql: str, params: 
         await asyncio.gather(task, return_exceptions=True)
         raise
     return task
+
+
+class _IsolatedWorkerSession:
+    """Run the worker's real RPC calls against its temporary test schema."""
+
+    def __init__(self, engine, schema: str, observed_checkpoints: list[dict],
+                 observed_statements: list[str], observed_snapshot_identities: list[tuple]):
+        self.engine = engine
+        self.schema = schema
+        self.observed_checkpoints = observed_checkpoints
+        self.observed_statements = observed_statements
+        self.observed_snapshot_identities = observed_snapshot_identities
+        self.connection = None
+        self.transaction = None
+
+    async def __aenter__(self):
+        self.connection = await self.engine.connect()
+        self.transaction = await self.connection.begin()
+        await _as_role(self.connection, "service_role")
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        try:
+            if self.transaction is not None and self.transaction.is_active:
+                await self.transaction.rollback()
+        finally:
+            await self.connection.close()
+
+    async def execute(self, statement, params):
+        import re
+
+        sql = str(statement)
+        sql = re.sub(
+            r"\bpublic\.(claim_chat_generation_worker|read_chat_generation_context_snapshot|"
+            r"heartbeat_chat_generation_worker_status|checkpoint_chat_generation|"
+            r"finalize_chat_generation_worker)\b",
+            lambda match: f'"{self.schema}".{match.group(1)}',
+            sql,
+        )
+        self.observed_statements.append(sql)
+        if "read_chat_generation_context_snapshot" in sql:
+            self.observed_snapshot_identities.append((params["worker_token"], params["worker_epoch"]))
+        result = await self.connection.execute(text(sql), params)
+        if "checkpoint_chat_generation" in sql:
+            checkpoint = (await self.connection.execute(text(
+                f'''SELECT checkpoint_seq, checkpoint_delta, partial_content,
+                           safe_partial_content, worker_epoch
+                      FROM "{self.schema}".chat_generation_private_checkpoints
+                     WHERE generation_id=:generation_id'''
+            ), {"generation_id": params["generation_id"]})).mappings().one()
+            self.observed_checkpoints.append(dict(checkpoint))
+        return result
+
+    async def commit(self):
+        await self.transaction.commit()
+
+
+async def _install_worker_integration_schema(connection, schema: str, migration_dir: Path) -> None:
+    """Install the same UUID-isolated lifecycle schema used by the migration harness."""
+    await connection.exec_driver_sql(f'GRANT USAGE ON SCHEMA "{schema}" TO authenticated, service_role')
+    await connection.exec_driver_sql(f'''CREATE TABLE "{schema}".conversations (
+        id uuid PRIMARY KEY, user_id uuid NOT NULL, workspace_id uuid
+    )''')
+    await connection.exec_driver_sql(f'''CREATE TABLE "{schema}".workspaces (
+        id uuid PRIMARY KEY, user_id uuid NOT NULL
+    )''')
+    await connection.exec_driver_sql(f'''CREATE TABLE "{schema}".documents (
+        id uuid PRIMARY KEY, workspace_id uuid NOT NULL, user_id uuid NOT NULL,
+        original_filename text NOT NULL
+    )''')
+    await connection.exec_driver_sql(f'''CREATE TABLE "{schema}".document_chunks (
+        id uuid PRIMARY KEY, document_id uuid NOT NULL, workspace_id uuid NOT NULL,
+        user_id uuid NOT NULL, content text NOT NULL,
+        page_number_start integer NOT NULL, page_number_end integer NOT NULL,
+        token_count integer NOT NULL DEFAULT 0
+    )''')
+    await connection.exec_driver_sql(f'''CREATE TABLE "{schema}".messages (
+        id uuid PRIMARY KEY, conversation_id uuid NOT NULL
+            REFERENCES "{schema}".conversations(id) ON DELETE CASCADE,
+        role varchar(32) NOT NULL CHECK (role IN ('user','assistant','system')),
+        content text NOT NULL, citations jsonb DEFAULT '[]'::jsonb,
+        generation_status varchar(16), generation_metadata jsonb,
+        CHECK ((role = 'assistant' AND generation_status IN
+            ('completed','incomplete','interrupted','blocked','failed','unverified'))
+            OR (role <> 'assistant' AND generation_status IS NULL))
+    )''')
+    await connection.exec_driver_sql(f'ALTER TABLE "{schema}".conversations ENABLE ROW LEVEL SECURITY')
+    await connection.exec_driver_sql(f'ALTER TABLE "{schema}".messages ENABLE ROW LEVEL SECURITY')
+    await connection.exec_driver_sql(f'''CREATE POLICY "Users can insert messages in their conversations"
+        ON "{schema}".messages FOR INSERT TO authenticated WITH CHECK (
+            EXISTS (SELECT 1 FROM "{schema}".conversations c
+                WHERE c.id = conversation_id AND c.user_id = auth.uid()))''')
+    await connection.exec_driver_sql(f'''CREATE POLICY c_select ON "{schema}".conversations
+        FOR SELECT TO authenticated USING (user_id = auth.uid())''')
+    await connection.exec_driver_sql(f'''CREATE POLICY c_delete ON "{schema}".conversations
+        FOR DELETE TO authenticated USING (user_id = auth.uid())''')
+    await connection.exec_driver_sql(f'''CREATE POLICY m_select ON "{schema}".messages
+        FOR SELECT TO authenticated USING (EXISTS (SELECT 1 FROM "{schema}".conversations c
+            WHERE c.id = conversation_id AND c.user_id = auth.uid()))''')
+    await connection.exec_driver_sql(f'''CREATE POLICY m_delete ON "{schema}".messages
+        FOR DELETE TO authenticated USING (EXISTS (SELECT 1 FROM "{schema}".conversations c
+            WHERE c.id = conversation_id AND c.user_id = auth.uid()))''')
+    await connection.exec_driver_sql(f'GRANT SELECT, DELETE ON "{schema}".conversations TO authenticated')
+    await connection.exec_driver_sql(f'GRANT SELECT ON "{schema}".messages TO authenticated')
+    await connection.exec_driver_sql(f'GRANT INSERT, DELETE ON "{schema}".messages TO authenticated')
+    await connection.exec_driver_sql(f'GRANT SELECT, INSERT ON "{schema}".messages TO service_role')
+    import sqlparse
+    for migration in MIGRATIONS:
+        migration_sql = (migration_dir / migration).read_text(encoding="utf-8").replace(
+            "public.", f'"{schema}".'
+        )
+        for statement in sqlparse.split(migration_sql):
+            if statement.strip():
+                await connection.exec_driver_sql(statement)
+
+
+@pytest.mark.asyncio
+async def test_chat_generation_worker_postgres_rpc_integration():
+    """Exercise ChatGenerationWorker end-to-end against disposable PostgreSQL RPCs."""
+    database_url = os.environ.get("RLS_TEST_DATABASE_URL", "").strip()
+    if not database_url:
+        pytest.skip("Set RLS_TEST_DATABASE_URL to run chat generation worker PostgreSQL integration")
+    _validate_rls_test_target(
+        database_url,
+        os.environ.get("RLS_TEST_DATABASE_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_PROJECT_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_DATABASE_ACKNOWLEDGE_DISPOSABLE", "").strip(),
+    )
+
+    from app.llm.base import GenerationOutcome, GenerationTerminal, TextDelta
+    from app.services.chat_generation_worker import ChatGenerationWorker
+
+    schema = f"codex_chat_worker_{uuid.uuid4().hex}"
+    migration_dir = Path(__file__).resolve().parents[2] / "supabase" / "migrations"
+    engine = create_async_engine(database_url, pool_size=5, max_overflow=2)
+    schema_created = False
+    owner = uuid.uuid4()
+    conversation_a_id, conversation_b_id = uuid.uuid4(), uuid.uuid4()
+    generation_a_id, generation_b_id = uuid.uuid4(), uuid.uuid4()
+    observed_checkpoints: list[dict] = []
+    observed_statements: list[str] = []
+    observed_snapshot_identities: list[tuple] = []
+    provider_events: list[tuple] = []
+
+    class FakeGeminiProvider:
+        async def generate_events(self, *, prompt, system_instruction, max_output_tokens):
+            provider_events.append(("called", prompt, system_instruction, max_output_tokens))
+            assert prompt == "Captured prompt"
+            assert system_instruction == "Captured system instruction"
+            assert max_output_tokens == 8192
+            provider_events.append(("delta", "Integration answer"))
+            yield TextDelta("Integration answer")
+            await asyncio.sleep(0.04)
+            provider_events.append(("delta", " with streamed chunks."))
+            yield TextDelta(" with streamed chunks.")
+            provider_events.append(("terminal", GenerationOutcome.COMPLETED, "STOP"))
+            yield GenerationTerminal(GenerationOutcome.COMPLETED, finish_reason="STOP")
+
+    provider_configs = []
+
+    def fake_provider_factory(config):
+        provider_configs.append(config)
+        return FakeGeminiProvider()
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def session_factory():
+        session = _IsolatedWorkerSession(
+            engine, schema, observed_checkpoints, observed_statements,
+            observed_snapshot_identities,
+        )
+        async with session:
+            yield session
+
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            schema_created = True
+            await _install_worker_integration_schema(connection, schema, migration_dir)
+            await connection.execute(text(f'''INSERT INTO "{schema}".conversations(id,user_id)
+                VALUES (:conversation_a,:owner),(:conversation_b,:owner)'''),
+                {"conversation_a": conversation_a_id, "conversation_b": conversation_b_id, "owner": owner})
+
+        async with engine.begin() as connection:
+            await _as_role(connection, "authenticated", owner)
+            await _create_generation(
+                connection, schema, generation_id=generation_a_id,
+                conversation_id=conversation_a_id, user_id=owner,
+                content="exercise stale worker fencing",
+            )
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            dispatch_token_a = await connection.scalar(text(
+                f'SELECT "{schema}".claim_chat_generation_dispatch(:generation_id,20)'
+            ), {"generation_id": generation_a_id})
+            assert dispatch_token_a is not None
+            claim_a = (await connection.execute(text(
+                f'SELECT * FROM "{schema}".claim_chat_generation_worker(:generation_id,:dispatch_token,20)'
+            ), {"generation_id": generation_a_id, "dispatch_token": dispatch_token_a})).mappings().one()
+            assert claim_a["state"] == "running"
+            stale_token = uuid.uuid4()
+            stale_epoch = int(claim_a["worker_epoch"]) + 1
+            assert await connection.scalar(text(f'''SELECT "{schema}".checkpoint_chat_generation(
+                :id,:token,:epoch,1,'stale','stale','')'''),
+                {"id": generation_a_id, "token": claim_a["worker_token"], "epoch": stale_epoch}) is False
+            assert (await connection.execute(text(f'''SELECT * FROM
+                "{schema}".heartbeat_chat_generation_worker_status(:id,:token,:epoch,20)'''),
+                {"id": generation_a_id, "token": stale_token, "epoch": claim_a["worker_epoch"]})).first() is None
+            assert (await connection.execute(text(f'''SELECT * FROM
+                "{schema}".read_chat_generation_context_snapshot(:id,:token,:epoch)'''),
+                {"id": generation_a_id, "token": stale_token, "epoch": claim_a["worker_epoch"]})).first() is None
+            assert await connection.scalar(text(f'''SELECT "{schema}".finalize_chat_generation_worker(
+                :id,:token,:epoch,'completed','generation_complete','stale','[]'::jsonb,NULL)'''),
+                {"id": generation_a_id, "token": stale_token, "epoch": claim_a["worker_epoch"]}) is None
+
+        # Generation B is queued independently; the worker itself must consume
+        # its dispatch token and perform the only worker claim for this record.
+        async with engine.begin() as connection:
+            await _as_role(connection, "authenticated", owner)
+            await _create_generation(
+                connection, schema, generation_id=generation_b_id,
+                conversation_id=conversation_b_id, user_id=owner,
+                content="exercise snapshot-only worker execution",
+            )
+        from app.services.chat_generation_context import verify_snapshot_for_execution
+        async with engine.connect() as connection:
+            accepted_snapshot = (await connection.execute(text(f'''SELECT snapshot_version,
+                    snapshot_payload, context_hash
+                FROM "{schema}".chat_generation_context_snapshots WHERE generation_id=:id'''),
+                {"id": generation_b_id})).mappings().one()
+        snapshot_b = verify_snapshot_for_execution(
+            accepted_snapshot["snapshot_payload"],
+            str(accepted_snapshot["context_hash"]),
+            int(accepted_snapshot["snapshot_version"]),
+        )
+        assert len(snapshot_b.prompt_plan) == 1
+        assert snapshot_b.prompt_plan[0].prompt == "Captured prompt"
+        assert snapshot_b.prompt_plan[0].generation_config.provider == "gemini"
+        assert snapshot_b.prompt_plan[0].generation_config.model == "gemini-test-model"
+        assert snapshot_b.prompt_plan[0].generation_config.thinking_level == "medium"
+        assert snapshot_b.prompt_plan[0].max_output_tokens == 8192
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            dispatch_token_b = await connection.scalar(text(
+                f'SELECT "{schema}".claim_chat_generation_dispatch(:generation_id,20)'
+            ), {"generation_id": generation_b_id})
+            assert dispatch_token_b is not None
+
+        worker = ChatGenerationWorker(
+            session_factory=session_factory,
+            provider_factory=fake_provider_factory,
+            heartbeat_seconds=0.01,
+            token_counter=lambda value: 1,
+        )
+        message_id = await worker.run(generation_b_id, dispatch_token_b)
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            run = (await connection.execute(text(f'''SELECT state, termination_reason, worker_token,
+                    worker_epoch, worker_heartbeat_at, assistant_message_id
+                FROM "{schema}".chat_generation_runs WHERE generation_id=:id'''),
+                {"id": generation_b_id})).mappings().one()
+            messages = (await connection.execute(text(f'''SELECT id, content, generation_status,
+                    generation_metadata
+                FROM "{schema}".messages WHERE generation_id=:id AND role='assistant' '''),
+                {"id": generation_b_id})).all()
+            assert await connection.scalar(text(f'''SELECT count(*) FROM
+                "{schema}".chat_generation_private_checkpoints WHERE generation_id=:id'''),
+                {"id": generation_b_id}) == 0
+
+            run_a = (await connection.execute(text(f'''SELECT state FROM
+                "{schema}".chat_generation_runs WHERE generation_id=:id'''),
+                {"id": generation_a_id})).one()
+            assert run_a.state == "running"
+
+        persisted_content = messages[0].content if messages else None
+        persisted_metadata = messages[0].generation_metadata if messages else None
+        assert run["state"] == "completed", (
+            f"worker finalized state={run['state']!r} reason={run['termination_reason']!r}; "
+            f"assistant_content={persisted_content!r} metadata={persisted_metadata!r}"
+        )
+        assert run["termination_reason"] == "generation_complete"
+        assert run["worker_token"] is not None
+        assert run["worker_epoch"] >= 1
+        assert run["worker_heartbeat_at"] is not None
+        assert message_id is not None
+        assert run["assistant_message_id"] is not None
+        assert str(run["assistant_message_id"]) == message_id
+        assert len(messages) == 1
+        assert str(messages[0].id) == message_id
+        assert messages[0].content == "Integration answer with streamed chunks."
+        assert messages[0].generation_status == "completed"
+        assert len(provider_configs) == 1
+        assert provider_configs[0] == snapshot_b.prompt_plan[0].generation_config
+        assert provider_configs[0].provider == "gemini"
+        assert provider_configs[0].model == "gemini-test-model"
+        assert provider_configs[0].thinking_level == "medium"
+        assert provider_configs[0].generation_parameters.max_output_tokens == 8192
+        assert provider_events == [
+            ("called", "Captured prompt", "Captured system instruction", 8192),
+            ("delta", "Integration answer"),
+            ("delta", " with streamed chunks."),
+            ("terminal", GenerationOutcome.COMPLETED, "STOP"),
+        ]
+        assert len(observed_snapshot_identities) == 1
+        assert observed_snapshot_identities[0] == (run["worker_token"], run["worker_epoch"])
+        assert len(observed_checkpoints) == 2
+        assert [item["checkpoint_seq"] for item in observed_checkpoints] == [1, 2]
+        assert all(item["safe_partial_content"] == "" for item in observed_checkpoints)
+        assert any("read_chat_generation_context_snapshot" in statement for statement in observed_statements)
+        assert any("heartbeat_chat_generation_worker_status" in statement for statement in observed_statements)
+        assert sum("claim_chat_generation_worker" in statement for statement in observed_statements) == 1
+        assert sum("finalize_chat_generation_worker" in statement for statement in observed_statements) == 1
+
+    finally:
+        await engine.dispose()
+        if schema_created:
+            cleanup_engine = create_async_engine(database_url)
+            try:
+                async with cleanup_engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                    assert await connection.scalar(text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=:schema)"
+                    ), {"schema": schema}) is False
+            finally:
+                await cleanup_engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -355,6 +708,19 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                    AND p.proname='create_chat_generation_with_snapshot_service_internal'
             '''), {"schema": schema})).one()
             assert internal_acceptance_access == (False, False, False, True)
+            generation_validator_access = (await connection.execute(text('''
+                SELECT has_function_privilege('service_role', p.oid, 'EXECUTE'),
+                       has_function_privilege('authenticated', p.oid, 'EXECUTE'),
+                       has_function_privilege('anon', p.oid, 'EXECUTE'),
+                       NOT EXISTS (
+                           SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+                            WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+                       )
+                  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                 WHERE n.nspname=:schema
+                   AND p.proname='_validate_generation_configuration_snapshot_v2'
+            '''), {"schema": schema})).one()
+            assert generation_validator_access == (False, False, False, True)
             acceptance_owner_boundary = (await connection.execute(text('''
                 SELECT wrapper.proowner = internal.proowner,
                        has_function_privilege(wrapper.proowner, internal.oid, 'EXECUTE')
@@ -442,7 +808,7 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             with pytest.raises(DBAPIError) as authenticated_acceptance:
                 async with connection.begin_nested():
                     await connection.execute(text(f'''SELECT * FROM "{schema}".create_chat_generation_with_snapshot(
-                        :gid,:cid,:uid,:version,:fingerprint,:content,'Detailed Guidance',NULL,NULL,NULL,1::smallint,
+                        :gid,:cid,:uid,:version,:fingerprint,:content,'Detailed Guidance',NULL,NULL,NULL,2::smallint,
                         CAST(:snapshot AS jsonb),:digest,:canonical_snapshot,:canonical_request)'''), {
                         "gid": denied_generation, "cid": conversation_id, "uid": owner,
                         "version": denied_version,
@@ -639,7 +1005,7 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                 fingerprint = "0" * 64 if fingerprint != "0" * 64 else "1" * 64
             await _as_role(connection, "service_role", owner)
             return await connection.execute(text(f'''SELECT * FROM "{schema}".create_chat_generation_with_snapshot(
-                :gid,:cid,:uid,:version,:fingerprint,:content,'Detailed Guidance',:workspace,:doc,NULL,1::smallint,
+                :gid,:cid,:uid,:version,:fingerprint,:content,'Detailed Guidance',:workspace,:doc,NULL,2::smallint,
                 CAST(:snapshot AS jsonb),:digest,:canonical_snapshot,:canonical_request)'''), {
                 "gid": generation_id or uuid.uuid4(), "cid": conversation,
                 "uid": request_user_id or owner, "version": version,
@@ -712,7 +1078,7 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                 async with connection.begin_nested():
                     await _as_role(connection, "service_role", owner)
                     await connection.execute(text(f'''SELECT * FROM "{schema}".create_chat_generation_with_snapshot(
-                        :gid,:cid,:uid,0,:fingerprint,:content,'Detailed Guidance',NULL,NULL,NULL,1::smallint,
+                        :gid,:cid,:uid,0,:fingerprint,:content,'Detailed Guidance',NULL,NULL,NULL,2::smallint,
                         CAST(:snapshot AS jsonb),:hash,:canonical_snapshot,:canonical_request)'''), {
                         "gid": stale_generation, "cid": version_conversation, "uid": owner,
                         "fingerprint": stale_fingerprint, "content": stale_content,
@@ -2088,6 +2454,72 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             await _as_role(connection, "service_role")
             assert await connection.scalar(text(f'SELECT count(*) FROM "{schema}".chat_generation_runs WHERE generation_id=:id'), {"id": generation_id}) == 0
             assert await connection.scalar(text(f'SELECT count(*) FROM "{schema}".messages WHERE generation_id=:id'), {"id": generation_id}) == 0
+
+        # C2.5 get_due_queued_chat_generations integration tests
+        # 1. Denied to anon and authenticated
+        async with engine.begin() as connection:
+            await _as_role(connection, "anon")
+            with pytest.raises(DBAPIError) as anon_err:
+                await connection.execute(text(f'SELECT * FROM "{schema}".get_due_queued_chat_generations(10)'))
+            assert anon_err.value.orig.sqlstate == "42501"
+
+        async with engine.begin() as connection:
+            await _as_role(connection, "authenticated", owner)
+            with pytest.raises(DBAPIError) as auth_err:
+                await connection.execute(text(f'SELECT * FROM "{schema}".get_due_queued_chat_generations(10)'))
+            assert auth_err.value.orig.sqlstate == "42501"
+
+        # 2. Allowed to service_role: empty queue
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            due = (await connection.execute(text(f'SELECT * FROM "{schema}".get_due_queued_chat_generations(10)'))).fetchall()
+            assert len(due) == 0
+
+            q_conv1 = uuid.uuid4()
+            q_conv2 = uuid.uuid4()
+            q_conv3 = uuid.uuid4()
+            q_conv4 = uuid.uuid4()
+            q_msg1 = uuid.uuid4()
+            q_msg2 = uuid.uuid4()
+            q_msg3 = uuid.uuid4()
+            q_msg4 = uuid.uuid4()
+            q_gen1 = uuid.uuid4()
+            q_gen2 = uuid.uuid4()
+            q_gen3 = uuid.uuid4()
+            q_gen4 = uuid.uuid4()
+
+            await connection.execute(text(f'''INSERT INTO "{schema}".conversations(id, user_id) VALUES
+                (:c1, :uid), (:c2, :uid), (:c3, :uid), (:c4, :uid)'''),
+                {"c1": q_conv1, "c2": q_conv2, "c3": q_conv3, "c4": q_conv4, "uid": owner})
+            await connection.execute(text(f'''INSERT INTO "{schema}".messages(id, conversation_id, role, content) VALUES
+                (:m1, :c1, 'user', 'due 1'), (:m2, :c2, 'user', 'due 2'),
+                (:m3, :c3, 'user', 'future'), (:m4, :c4, 'user', 'running')'''),
+                {"m1": q_msg1, "c1": q_conv1, "m2": q_msg2, "c2": q_conv2,
+                 "m3": q_msg3, "c3": q_conv3, "m4": q_msg4, "c4": q_conv4})
+            await connection.execute(text(f'''INSERT INTO "{schema}".chat_generation_runs(
+                generation_id, conversation_id, user_id, user_message_id, request_fingerprint, chat_mode,
+                state, next_dispatch_at) VALUES
+                (:g1, :c1, :uid, :m1, :fp1, 'detailed', 'queued', clock_timestamp() - interval '10 seconds'),
+                (:g2, :c2, :uid, :m2, :fp2, 'detailed', 'queued', clock_timestamp() - interval '5 seconds'),
+                (:g3, :c3, :uid, :m3, :fp3, 'detailed', 'queued', clock_timestamp() + interval '1 hour'),
+                (:g4, :c4, :uid, :m4, :fp4, 'detailed', 'running', clock_timestamp() - interval '10 seconds')'''),
+                {"g1": q_gen1, "c1": q_conv1, "m1": q_msg1, "fp1": uuid.uuid4().hex * 2,
+                 "g2": q_gen2, "c2": q_conv2, "m2": q_msg2, "fp2": uuid.uuid4().hex * 2,
+                 "g3": q_gen3, "c3": q_conv3, "m3": q_msg3, "fp3": uuid.uuid4().hex * 2,
+                 "g4": q_gen4, "c4": q_conv4, "m4": q_msg4, "fp4": uuid.uuid4().hex * 2,
+                 "uid": owner})
+
+            due_rows = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(10)'))).scalars().all()
+            assert due_rows == [q_gen1, q_gen2]
+
+            limit1 = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(1)'))).scalars().all()
+            assert limit1 == [q_gen1]
+
+            limit_null = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(NULL)'))).scalars().all()
+            assert limit_null == [q_gen1, q_gen2]
+
+            limit_neg = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(-5)'))).scalars().all()
+            assert limit_neg == [q_gen1]
 
     finally:
         try:

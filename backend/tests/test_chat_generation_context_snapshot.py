@@ -10,6 +10,7 @@ from app.core.security import AuthenticatedUser
 from app.db.session import _ServiceRoleSyncSession
 from app.services import chat_generation_context as context
 from app.services.document_summary_service import DocumentSummaryService, _SummarySegment
+from app.llm.gemini_provider import GeminiProvider
 
 
 def _snapshot(path="document", **overrides):
@@ -47,7 +48,9 @@ def _snapshot(path="document", **overrides):
 def _summary_fixture(chunk_count=1, *, unique_source=False):
     workspace_id = uuid.uuid4()
     document = SimpleNamespace(id=uuid.uuid4(), original_filename="Snapshot summary.pdf")
-    provider = SimpleNamespace(model_name="fixture-model", thinking_level="low")
+    provider = GeminiProvider(
+        api_key="test-dummy-key", model_name="fixture-model", thinking_level="low",
+    )
     chunks = []
     for index in range(chunk_count):
         content = (
@@ -147,11 +150,11 @@ def test_solver_result_is_preserved_as_a_prompt_input():
 
 
 def test_whole_document_summary_keeps_ordered_sources_and_exact_call_plan():
-    chunks, document, _, fields, payload = _summary_fixture(24, unique_source=True)
-    prepared = context.prepare_snapshot(payload)
+    chunks, document, provider, fields, payload = _summary_fixture(24, unique_source=True)
+    prepared = context.prepare_snapshot(payload, provider=provider)
     encoded = context.canonical_json_bytes(prepared.payload).decode("utf-8")
     repeated_plan = context.build_whole_document_summary_snapshot_fields(
-        chunks, document, payload["original_request"], SimpleNamespace(model_name="fixture-model", thinking_level="low"),
+        chunks, document, payload["original_request"], provider,
     )["whole_document_summary_plan"]
 
     assert [item["source_index"] for item in prepared.payload["whole_document_source_chunks"]] == list(range(1, 25))
@@ -163,8 +166,8 @@ def test_whole_document_summary_keeps_ordered_sources_and_exact_call_plan():
 
 
 def test_snapshot_map_prompt_reconstructs_exactly_from_once_stored_source():
-    chunks, document, _, fields, payload = _summary_fixture(22)
-    prepared = context.prepare_snapshot(payload)
+    chunks, document, provider, fields, payload = _summary_fixture(22)
+    prepared = context.prepare_snapshot(payload, provider=provider)
     sources = prepared.payload["whole_document_source_chunks"]
     for call in prepared.payload["prompt_plan"]:
         live_group = [chunks[index - 1] for index in call["source_indices"]]
@@ -195,7 +198,7 @@ def test_summary_snapshot_uses_the_live_persisted_token_adjustment():
         chunks, document, payload["original_request"], provider,
     )
     payload.update(fields)
-    prepared = context.prepare_snapshot(payload)
+    prepared = context.prepare_snapshot(payload, provider=provider)
     call = prepared.payload["prompt_plan"][0]
     assert call["estimated_input_tokens"] == fields["prompt_plan"][0]["estimated_input_tokens"]
     source_items = prepared.payload["whole_document_source_chunks"]
@@ -241,15 +244,18 @@ def test_recursive_reduction_prompt_reconstruction_is_deterministic(monkeypatch)
 
 @pytest.mark.parametrize("source_tokens", [10_000, 100_000, 500_000])
 def test_summary_snapshot_size_and_call_estimates_for_representative_fixtures(source_tokens):
-    chunks, _, _, fields, payload = _summary_fixture(source_tokens // 500)
-    validated = context.GenerationContextSnapshot.model_validate(payload)
-    encoded = context.canonical_json_bytes(validated.model_dump(mode="json"))
-    if len(encoded) > context.MAX_CANONICAL_SNAPSHOT_BYTES:
-        with pytest.raises(context.SnapshotPreparationError, match="snapshot limit"):
-            context.prepare_snapshot(payload)
+    chunks, _, provider, fields, payload = _summary_fixture(source_tokens // 500)
+    try:
+        prepared = context.prepare_snapshot(payload, provider=provider)
+    except context.SnapshotPreparationError as exc:
+        assert "snapshot limit" in str(exc)
+        encoded_bytes = None
     else:
-        prepared = context.prepare_snapshot(payload)
-        assert prepared.canonical_bytes == len(encoded)
+        encoded_bytes = len(context.canonical_json_bytes(prepared.payload))
+        assert prepared.canonical_bytes == encoded_bytes
+    if encoded_bytes is None:
+        with pytest.raises(context.SnapshotPreparationError, match="snapshot limit"):
+            context.prepare_snapshot(payload, provider=provider)
     estimates = fields["whole_document_summary_plan"]["estimates"]
     assert estimates["persisted_source_tokens"] == sum(chunk.token_count for chunk in chunks)
     groups = fields["whole_document_summary_plan"]["map_groups"]
@@ -257,7 +263,7 @@ def test_summary_snapshot_size_and_call_estimates_for_representative_fixtures(so
     print({
         "source_tokens": estimates["persisted_source_tokens"],
         "chunks": estimates["source_chunk_count"],
-        "canonical_bytes": len(encoded),
+        "canonical_bytes": encoded_bytes,
         "map_calls": estimates["map_calls"],
         "reduction_calls_at_max_output": estimates["reduction_calls_at_max_output"],
         "total_calls_at_max_output": estimates["total_calls_at_max_output"],
@@ -277,10 +283,10 @@ def test_history_limit_and_empty_prompt_plan_fail_without_truncation():
 
 def test_generation_path_prompt_and_output_limits_follow_runtime_config(monkeypatch):
     configured_budget = context.settings.DOCUMENT_SUMMARY_INPUT_TOKEN_BUDGET
-    _, _, _, _, summary_payload = _summary_fixture(1)
+    _, _, provider, _, summary_payload = _summary_fixture(1)
     monkeypatch.setattr(context.settings, "DOCUMENT_SUMMARY_INPUT_TOKEN_BUDGET", 1)
     with pytest.raises(context.SnapshotPreparationError, match="input budget"):
-        context.prepare_snapshot(summary_payload)
+        context.prepare_snapshot(summary_payload, provider=provider)
 
     # Regular chat has no summary-specific input cap; only its configured
     # generation output ceiling applies.
@@ -395,7 +401,7 @@ def test_request_fingerprint_matches_canonical_request_payload():
 
 
 def test_actual_summary_snapshot_over_cap_is_rejected_before_acceptance(monkeypatch):
-    _, _, _, _, payload = _summary_fixture(2)
+    _, _, provider, _, payload = _summary_fixture(2)
     monkeypatch.setattr(context, "MAX_CANONICAL_SNAPSHOT_BYTES", 128)
     with pytest.raises(context.SnapshotPreparationError, match="snapshot limit"):
-        context.prepare_snapshot(payload)
+        context.prepare_snapshot(payload, provider=provider)
