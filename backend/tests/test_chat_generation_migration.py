@@ -2455,72 +2455,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             assert await connection.scalar(text(f'SELECT count(*) FROM "{schema}".chat_generation_runs WHERE generation_id=:id'), {"id": generation_id}) == 0
             assert await connection.scalar(text(f'SELECT count(*) FROM "{schema}".messages WHERE generation_id=:id'), {"id": generation_id}) == 0
 
-        # C2.5 get_due_queued_chat_generations integration tests
-        # 1. Denied to anon and authenticated
-        async with engine.begin() as connection:
-            await _as_role(connection, "anon")
-            with pytest.raises(DBAPIError) as anon_err:
-                await connection.execute(text(f'SELECT * FROM "{schema}".get_due_queued_chat_generations(10)'))
-            assert anon_err.value.orig.sqlstate == "42501"
-
-        async with engine.begin() as connection:
-            await _as_role(connection, "authenticated", owner)
-            with pytest.raises(DBAPIError) as auth_err:
-                await connection.execute(text(f'SELECT * FROM "{schema}".get_due_queued_chat_generations(10)'))
-            assert auth_err.value.orig.sqlstate == "42501"
-
-        # 2. Allowed to service_role: empty queue
-        async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
-            due = (await connection.execute(text(f'SELECT * FROM "{schema}".get_due_queued_chat_generations(10)'))).fetchall()
-            assert len(due) == 0
-
-            q_conv1 = uuid.uuid4()
-            q_conv2 = uuid.uuid4()
-            q_conv3 = uuid.uuid4()
-            q_conv4 = uuid.uuid4()
-            q_msg1 = uuid.uuid4()
-            q_msg2 = uuid.uuid4()
-            q_msg3 = uuid.uuid4()
-            q_msg4 = uuid.uuid4()
-            q_gen1 = uuid.uuid4()
-            q_gen2 = uuid.uuid4()
-            q_gen3 = uuid.uuid4()
-            q_gen4 = uuid.uuid4()
-
-            await connection.execute(text(f'''INSERT INTO "{schema}".conversations(id, user_id) VALUES
-                (:c1, :uid), (:c2, :uid), (:c3, :uid), (:c4, :uid)'''),
-                {"c1": q_conv1, "c2": q_conv2, "c3": q_conv3, "c4": q_conv4, "uid": owner})
-            await connection.execute(text(f'''INSERT INTO "{schema}".messages(id, conversation_id, role, content) VALUES
-                (:m1, :c1, 'user', 'due 1'), (:m2, :c2, 'user', 'due 2'),
-                (:m3, :c3, 'user', 'future'), (:m4, :c4, 'user', 'running')'''),
-                {"m1": q_msg1, "c1": q_conv1, "m2": q_msg2, "c2": q_conv2,
-                 "m3": q_msg3, "c3": q_conv3, "m4": q_msg4, "c4": q_conv4})
-            await connection.execute(text(f'''INSERT INTO "{schema}".chat_generation_runs(
-                generation_id, conversation_id, user_id, user_message_id, request_fingerprint, chat_mode,
-                state, next_dispatch_at) VALUES
-                (:g1, :c1, :uid, :m1, :fp1, 'detailed', 'queued', clock_timestamp() - interval '10 seconds'),
-                (:g2, :c2, :uid, :m2, :fp2, 'detailed', 'queued', clock_timestamp() - interval '5 seconds'),
-                (:g3, :c3, :uid, :m3, :fp3, 'detailed', 'queued', clock_timestamp() + interval '1 hour'),
-                (:g4, :c4, :uid, :m4, :fp4, 'detailed', 'running', clock_timestamp() - interval '10 seconds')'''),
-                {"g1": q_gen1, "c1": q_conv1, "m1": q_msg1, "fp1": uuid.uuid4().hex * 2,
-                 "g2": q_gen2, "c2": q_conv2, "m2": q_msg2, "fp2": uuid.uuid4().hex * 2,
-                 "g3": q_gen3, "c3": q_conv3, "m3": q_msg3, "fp3": uuid.uuid4().hex * 2,
-                 "g4": q_gen4, "c4": q_conv4, "m4": q_msg4, "fp4": uuid.uuid4().hex * 2,
-                 "uid": owner})
-
-            due_rows = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(10)'))).scalars().all()
-            assert due_rows == [q_gen1, q_gen2]
-
-            limit1 = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(1)'))).scalars().all()
-            assert limit1 == [q_gen1]
-
-            limit_null = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(NULL)'))).scalars().all()
-            assert limit_null == [q_gen1, q_gen2]
-
-            limit_neg = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(-5)'))).scalars().all()
-            assert limit_neg == [q_gen1]
-
     finally:
         try:
             pending_tasks = set(competing_tasks)
@@ -2548,3 +2482,104 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                             ), {"schema": schema}) is False
                     finally:
                         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_get_due_queued_chat_generations_rpc_isolation():
+    """Verify get_due_queued_chat_generations access control and queue filtering in clean schema."""
+    database_url = os.environ.get("RLS_TEST_DATABASE_URL", "").strip()
+    if not database_url:
+        pytest.skip("Set RLS_TEST_DATABASE_URL to run queue RPC integration")
+    _validate_rls_test_target(
+        database_url,
+        os.environ.get("RLS_TEST_DATABASE_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_PROJECT_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_DATABASE_ACKNOWLEDGE_DISPOSABLE", "").strip(),
+    )
+
+    schema = f"codex_chat_queue_{uuid.uuid4().hex}"
+    migration_dir = Path(__file__).resolve().parents[2] / "supabase" / "migrations"
+    engine = create_async_engine(database_url, pool_size=5, max_overflow=2)
+    owner = uuid.uuid4()
+    schema_created = False
+
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            schema_created = True
+            await _install_worker_integration_schema(connection, schema, migration_dir)
+
+        # 1. Denied to anon and authenticated
+        async with engine.begin() as connection:
+            await _as_role(connection, "anon")
+            with pytest.raises(DBAPIError) as anon_err:
+                await connection.execute(text(f'SELECT * FROM "{schema}".get_due_queued_chat_generations(10)'))
+            assert anon_err.value.orig.sqlstate == "42501"
+
+        async with engine.begin() as connection:
+            await _as_role(connection, "authenticated", owner)
+            with pytest.raises(DBAPIError) as auth_err:
+                await connection.execute(text(f'SELECT * FROM "{schema}".get_due_queued_chat_generations(10)'))
+            assert auth_err.value.orig.sqlstate == "42501"
+
+        # 2. Allowed to service_role: empty queue returns 0 rows
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            due = (await connection.execute(text(f'SELECT * FROM "{schema}".get_due_queued_chat_generations(10)'))).fetchall()
+            assert len(due) == 0
+
+            # 3. Queued and due generations are returned in order; not-due or non-queued excluded
+            # Insert conversations as superuser/postgres so RLS grants are satisfied
+        async with engine.begin() as connection:
+            q_conv1, q_conv2, q_conv3, q_conv4 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+            q_msg1, q_msg2, q_msg3, q_msg4 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+            q_gen1, q_gen2, q_gen3, q_gen4 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+
+            await connection.execute(text(f'''INSERT INTO "{schema}".conversations(id, user_id) VALUES
+                (:c1, :uid), (:c2, :uid), (:c3, :uid), (:c4, :uid)'''),
+                {"c1": q_conv1, "c2": q_conv2, "c3": q_conv3, "c4": q_conv4, "uid": owner})
+            await connection.execute(text(f'''INSERT INTO "{schema}".messages(id, conversation_id, role, content) VALUES
+                (:m1, :c1, 'user', 'due 1'), (:m2, :c2, 'user', 'due 2'),
+                (:m3, :c3, 'user', 'future'), (:m4, :c4, 'user', 'running')'''),
+                {"m1": q_msg1, "c1": q_conv1, "m2": q_msg2, "c2": q_conv2,
+                 "m3": q_msg3, "c3": q_conv3, "m4": q_msg4, "c4": q_conv4})
+            await connection.execute(text(f'''INSERT INTO "{schema}".chat_generation_runs(
+                generation_id, conversation_id, user_id, user_message_id, request_fingerprint, chat_mode,
+                state, next_dispatch_at) VALUES
+                (:g1, :c1, :uid, :m1, :fp1, 'detailed', 'queued', clock_timestamp() - interval '10 seconds'),
+                (:g2, :c2, :uid, :m2, :fp2, 'detailed', 'queued', clock_timestamp() - interval '5 seconds'),
+                (:g3, :c3, :uid, :m3, :fp3, 'detailed', 'queued', clock_timestamp() + interval '1 hour'),
+                (:g4, :c4, :uid, :m4, :fp4, 'detailed', 'running', clock_timestamp() - interval '10 seconds')'''),
+                {"g1": q_gen1, "c1": q_conv1, "m1": q_msg1, "fp1": uuid.uuid4().hex * 2,
+                 "g2": q_gen2, "c2": q_conv2, "m2": q_msg2, "fp2": uuid.uuid4().hex * 2,
+                 "g3": q_gen3, "c3": q_conv3, "m3": q_msg3, "fp3": uuid.uuid4().hex * 2,
+                 "g4": q_gen4, "c4": q_conv4, "m4": q_msg4, "fp4": uuid.uuid4().hex * 2,
+                 "uid": owner})
+
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            due_rows = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(10)'))).scalars().all()
+            assert due_rows == [q_gen1, q_gen2]
+
+            # 4. Limit parameter bounds
+            limit1 = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(1)'))).scalars().all()
+            assert limit1 == [q_gen1]
+
+            limit_null = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(NULL)'))).scalars().all()
+            assert limit_null == [q_gen1, q_gen2]
+
+            limit_neg = (await connection.execute(text(f'SELECT generation_id FROM "{schema}".get_due_queued_chat_generations(-5)'))).scalars().all()
+            assert limit_neg == [q_gen1]
+
+    finally:
+        await engine.dispose()
+        if schema_created:
+            cleanup_engine = create_async_engine(database_url)
+            try:
+                async with cleanup_engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                    assert await connection.scalar(text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=:schema)"
+                    ), {"schema": schema}) is False
+            finally:
+                await cleanup_engine.dispose()
