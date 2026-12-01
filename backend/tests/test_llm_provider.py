@@ -971,3 +971,125 @@ def test_llm_factory_and_injection(monkeypatch):
     assert get_llm_provider() is custom_mock
 
     reset_llm_provider()
+
+
+@pytest.mark.asyncio
+async def test_gemini_generate_events_blocked_candidate_text_exception_stays_blocked():
+    """Blocked candidate where SDK response.text raises must classify as BLOCKED, not FAILED."""
+    provider = GeminiProvider(api_key="test-dummy-key")
+
+    class BlockedCandidateResponse:
+        candidates = [SimpleNamespace(finish_reason=types.FinishReason.SAFETY)]
+        prompt_feedback = None
+        usage_metadata = None
+        model_version = "gemini-3.5-flash-lite"
+        response_id = "resp-blocked-1"
+
+        @property
+        def text(self):
+            raise ValueError("Cannot access text on safety-blocked candidate")
+
+    async def chunks():
+        yield BlockedCandidateResponse()
+
+    _install_gemini_event_stream(provider, chunks())
+    events = [event async for event in provider.generate_events("event prompt")]
+
+    assert events == [GenerationTerminal(
+        status=GenerationOutcome.BLOCKED,
+        finish_reason="SAFETY",
+        candidate_count=1,
+        model_version="gemini-3.5-flash-lite",
+        response_id="resp-blocked-1",
+    )]
+
+
+@pytest.mark.asyncio
+async def test_gemini_generate_events_prompt_block_text_exception_stays_blocked():
+    """Prompt-level safety block where response.text raises must classify as BLOCKED, not FAILED."""
+    provider = GeminiProvider(api_key="test-dummy-key")
+
+    class PromptBlockedResponse:
+        candidates = []
+        prompt_feedback = SimpleNamespace(block_reason=types.BlockedReason.SAFETY)
+        usage_metadata = None
+        model_version = "gemini-3.5-flash-lite"
+        response_id = "resp-prompt-block"
+
+        @property
+        def text(self):
+            raise ValueError("No text available when prompt is blocked")
+
+    async def chunks():
+        yield PromptBlockedResponse()
+
+    _install_gemini_event_stream(provider, chunks())
+    events = [event async for event in provider.generate_events("event prompt")]
+
+    assert events == [GenerationTerminal(
+        status=GenerationOutcome.BLOCKED,
+        finish_reason="SAFETY",
+        candidate_count=0,
+        model_version="gemini-3.5-flash-lite",
+        response_id="resp-prompt-block",
+    )]
+
+
+@pytest.mark.asyncio
+async def test_gemini_generate_events_connection_and_timeout_errors_are_sanitized():
+    """Stream transport/timeout errors emit sanitized FAILED terminals with mapped error_type."""
+    provider = GeminiProvider(api_key="test-dummy-key")
+
+    async def dropped_chunks():
+        yield _event_response("partial before drop", None)
+        raise ConnectionResetError("secret socket peer detail")
+
+    _install_gemini_event_stream(provider, dropped_chunks())
+    events = [event async for event in provider.generate_events("event prompt")]
+
+    assert events[0] == TextDelta("partial before drop")
+    terminal = events[-1]
+    assert isinstance(terminal, GenerationTerminal)
+    assert terminal.status == GenerationOutcome.FAILED
+    assert terminal.error_type == "LLMProviderError"
+    assert "secret socket peer detail" not in repr(terminal)
+
+    async def timed_out_chunks():
+        yield _event_response("partial before timeout", None)
+        raise TimeoutError("internal deadline detail")
+
+    _install_gemini_event_stream(provider, timed_out_chunks())
+    timeout_events = [event async for event in provider.generate_events("event prompt")]
+    assert timeout_events[0] == TextDelta("partial before timeout")
+    assert timeout_events[-1].status == GenerationOutcome.FAILED
+    assert timeout_events[-1].error_type == "LLMTimeoutError"
+    assert "internal deadline detail" not in repr(timeout_events[-1])
+
+
+@pytest.mark.asyncio
+async def test_gemini_stream_with_metadata_ignores_unspecified_and_handles_prompt_block():
+    """generate_stream_with_metadata ignores FINISH_REASON_UNSPECIFIED and honors prompt blocks."""
+    provider = GeminiProvider(api_key="test-dummy-key")
+
+    async def trailing_unspecified():
+        yield _event_response("part 1", types.FinishReason.MAX_TOKENS)
+        yield _event_response("", types.FinishReason.FINISH_REASON_UNSPECIFIED)
+
+    _install_gemini_event_stream(provider, trailing_unspecified())
+    result = await provider.generate_stream_with_metadata("event prompt")
+    assert result.generation_status == "incomplete"
+    assert result.finish_reason == "MAX_TOKENS"
+    assert result.text == "part 1"
+
+    async def prompt_blocked():
+        yield SimpleNamespace(
+            candidates=[],
+            prompt_feedback=SimpleNamespace(block_reason=types.BlockedReason.SAFETY),
+            usage_metadata=None,
+            text=None,
+        )
+
+    _install_gemini_event_stream(provider, prompt_blocked())
+    blocked = await provider.generate_stream_with_metadata("event prompt")
+    assert blocked.generation_status == "blocked"
+    assert blocked.finish_reason == "SAFETY"

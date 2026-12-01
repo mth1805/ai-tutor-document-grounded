@@ -1,8 +1,14 @@
 """Mock LLM provider for unit and integration testing without external API calls."""
 import asyncio
 from typing import AsyncIterator, List, Optional
-from app.llm.base import BaseLLMProvider
-from app.llm.base import GenerationResult
+from app.llm.base import (
+    BaseLLMProvider,
+    GenerationEvent,
+    GenerationOutcome,
+    GenerationResult,
+    GenerationTerminal,
+    TextDelta,
+)
 from app.llm.exceptions import LLMProviderError
 
 
@@ -118,6 +124,41 @@ class MockLLMProvider(BaseLLMProvider):
             if self.token_delay > 0:
                 await asyncio.sleep(self.token_delay)
             yield token
+
+    async def generate_events(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        **kwargs,
+    ) -> AsyncIterator[GenerationEvent]:
+        """Deterministic incremental event stream for C2 worker tests and local mock mode."""
+        try:
+            async for token in self.generate_stream(prompt, system_instruction, **kwargs):
+                if token:
+                    yield TextDelta(text=token)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            error_type = type(exc).__name__
+            if not error_type.isidentifier():
+                error_type = "ProviderError"
+            error_code = getattr(exc, "code", None)
+            details = getattr(exc, "details", None)
+            if not isinstance(error_code, int) and isinstance(details, dict):
+                error_code = details.get("http_status")
+            if not isinstance(error_code, int) or not 100 <= error_code <= 599:
+                error_code = None
+            yield GenerationTerminal(
+                status=GenerationOutcome.FAILED,
+                error_type=error_type,
+                error_code=error_code,
+            )
+        else:
+            yield GenerationTerminal(
+                status=GenerationOutcome.COMPLETED,
+                finish_reason="STOP",
+                candidate_count=1,
+            )
 
     async def generate_stream_with_metadata(
         self,

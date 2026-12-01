@@ -20,7 +20,7 @@ def _snapshot(path="document", **overrides):
         "original_request": "Explain cell respiration",
         "normalized_mode": "Detailed Guidance",
         "workspace_id": str(uuid.uuid4()),
-        "selected_document_ids": [str(uuid.uuid4())],
+        "selected_document_ids": [source_id],
         "history": [{"role": "user", "content": "What is ATP?"}],
         "resolved_document_references": {"document_id": source_id, "resolution": "explicit"},
         "generation_path": path,
@@ -405,3 +405,380 @@ def test_actual_summary_snapshot_over_cap_is_rejected_before_acceptance(monkeypa
     monkeypatch.setattr(context, "MAX_CANONICAL_SNAPSHOT_BYTES", 128)
     with pytest.raises(context.SnapshotPreparationError, match="snapshot limit"):
         context.prepare_snapshot(payload, provider=provider)
+
+
+@pytest.mark.asyncio
+async def test_prepare_generation_context_maps_retrieved_chunk_final_rank(monkeypatch):
+    """Bug A regression: prepare_generation_context uses RetrievedChunk.final_rank without AttributeError."""
+    from datetime import datetime, timezone
+    from app.llm import MockLLMProvider
+    from app.models.document import Document
+    from app.schemas.retrieval import RetrievalResponse, RetrievalTimingMetrics, RetrievedChunk
+    from app.services.conversation_service import _IN_MEMORY_CONVERSATIONS, _IN_MEMORY_MESSAGES
+    from app.services.document_service import _IN_MEMORY_DOCUMENTS
+    from app.services.retrieval_service import RetrievalService
+
+    user_id = uuid.uuid4()
+    ws_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    chunk_id = uuid.uuid4()
+
+    _IN_MEMORY_DOCUMENTS[doc_id] = Document(
+        id=doc_id, workspace_id=ws_id, user_id=user_id,
+        original_filename="Physics.pdf", storage_path="p", mime_type="application/pdf",
+        file_size=100, status="processed", embedding_status="completed",
+        created_at=datetime.now(timezone.utc),
+    )
+
+    retrieved = RetrievedChunk(
+        chunk_id=chunk_id,
+        document_id=doc_id,
+        content="Force equals mass times acceleration.",
+        page_number_start=3,
+        page_number_end=3,
+        chunk_index=0,
+        dense_score=0.9,
+        lexical_score=0.8,
+        rrf_score=0.03,
+        rerank_score=0.92,
+        final_rank=1,
+        passed_relevance_gate=True,
+        retrieval_sources=["dense", "lexical"],
+    )
+
+    async def fake_retrieve(db, workspace_id, user_id, request, **_kwargs):
+        return RetrievalResponse(
+            workspace_id=workspace_id,
+            query=request.query,
+            results=[retrieved],
+            total_results=1,
+            has_sufficient_evidence=True,
+            relevance_threshold=0.35,
+            routing_path="QUALITY",
+            timings=RetrievalTimingMetrics(
+                query_embedding_ms=1, dense_retrieval_ms=1, lexical_retrieval_ms=1,
+                rrf_ms=1, rerank_ms=1, total_retrieval_ms=5,
+            ),
+        )
+
+    monkeypatch.setattr(RetrievalService, "retrieve", fake_retrieve)
+    try:
+        prep = await context.prepare_generation_context(
+            None,
+            conversation_id=conv_id,
+            user_id=user_id,
+            query="What is Newton's second law?",
+            chat_mode_str="Detailed Guidance",
+            workspace_id=ws_id,
+            document_id=None,
+            active_document_id=None,
+            provider=MockLLMProvider(),
+        )
+        assert prep["type"] == "snapshot"
+        assert prep["prepared"].payload["evidence"][0]["retrieval_rank"] == 1
+    finally:
+        _IN_MEMORY_DOCUMENTS.pop(doc_id, None)
+
+
+@pytest.mark.asyncio
+async def test_prepare_generation_context_web_fallback_errors_and_empty_results(monkeypatch):
+    """Bug B + web fallback contract: Tavily failure never raises NameError and empty results return web_search_empty."""
+    from app.llm import MockLLMProvider
+    from app.schemas.retrieval import RetrievalResponse, RetrievalTimingMetrics
+    from app.services.retrieval_service import RetrievalService
+    from app.web_search import reset_web_search_provider, set_web_search_provider
+    from app.web_search.exceptions import WebSearchAuthError
+    from app.web_search.mock_provider import MockWebSearchProvider
+
+    monkeypatch.setattr(context.settings, "WEB_SEARCH_FALLBACK_ENABLED", True)
+
+    async def empty_retrieve(db, workspace_id, user_id, request, **_kwargs):
+        return RetrievalResponse(
+            workspace_id=workspace_id, query=request.query, results=[],
+            total_results=0, has_sufficient_evidence=False,
+            relevance_threshold=0.35, routing_path="QUALITY",
+            timings=RetrievalTimingMetrics(
+                query_embedding_ms=0, dense_retrieval_ms=0, lexical_retrieval_ms=0,
+                rrf_ms=0, rerank_ms=0, total_retrieval_ms=0,
+            ),
+        )
+
+    monkeypatch.setattr(RetrievalService, "retrieve", empty_retrieve)
+    try:
+        set_web_search_provider(MockWebSearchProvider(simulate_error=WebSearchAuthError("Invalid Tavily key")))
+        failed = await context.prepare_generation_context(
+            None, conversation_id=uuid.uuid4(), user_id=uuid.uuid4(),
+            query="External question", chat_mode_str="Detailed Guidance",
+            workspace_id=uuid.uuid4(), document_id=None, active_document_id=None,
+            provider=MockLLMProvider(),
+        )
+        assert failed["type"] == "web_search_failed"
+        assert "Invalid Tavily key" in failed["message"]
+        assert failed["error_type"] == "WebSearchAuthError"
+
+        set_web_search_provider(MockWebSearchProvider(results=[]))
+        empty = await context.prepare_generation_context(
+            None, conversation_id=uuid.uuid4(), user_id=uuid.uuid4(),
+            query="Obscure external question", chat_mode_str="Detailed Guidance",
+            workspace_id=uuid.uuid4(), document_id=None, active_document_id=None,
+            provider=MockLLMProvider(),
+        )
+        assert empty["type"] == "web_search_empty"
+    finally:
+        reset_web_search_provider()
+
+
+@pytest.mark.asyncio
+async def test_document_selection_consistency_explicit_filename_history_and_mismatch_rejection(monkeypatch):
+    """Bug C regression: explicit, filename, and history doc selections validate cleanly; mismatches are rejected."""
+    from datetime import datetime, timezone
+    from app.llm import MockLLMProvider
+    from app.models.chunk import DocumentChunk
+    from app.models.conversation import Conversation
+    from app.models.document import Document
+    from app.models.message import Message
+    from app.models.workspace import Workspace
+    from app.schemas.retrieval import RetrievalResponse, RetrievalTimingMetrics, RetrievedChunk
+    from app.services.conversation_service import _IN_MEMORY_CONVERSATIONS, _IN_MEMORY_MESSAGES
+    from app.services.document_service import _IN_MEMORY_DOCUMENTS
+    from app.services.ingestion_service import _IN_MEMORY_CHUNKS
+    from app.services.retrieval_service import RetrievalService
+    from app.services.workspace_service import _IN_MEMORY_WORKSPACES
+
+    user = AuthenticatedUser(id=uuid.uuid4())
+    ws_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    other_doc_id = uuid.uuid4()
+    chunk_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    _IN_MEMORY_WORKSPACES[ws_id] = Workspace(
+        id=ws_id, user_id=user.id, name="Doc Ref Workspace",
+        created_at=now, updated_at=now,
+    )
+    _IN_MEMORY_CONVERSATIONS[conv_id] = Conversation(
+        id=conv_id, workspace_id=ws_id, user_id=user.id, title="Doc Ref",
+        created_at=now, updated_at=now,
+    )
+    _IN_MEMORY_DOCUMENTS[doc_id] = Document(
+        id=doc_id, workspace_id=ws_id, user_id=user.id,
+        original_filename="Syllabus.pdf", storage_path="s", mime_type="application/pdf",
+        file_size=100, status="processed", embedding_status="completed", created_at=now,
+    )
+    _IN_MEMORY_CHUNKS[doc_id] = [DocumentChunk(
+        id=chunk_id, document_id=doc_id, workspace_id=ws_id, user_id=user.id,
+        chunk_index=0, content="Exam is on Friday.", page_number_start=1, page_number_end=1,
+        token_count=5, embedding=[0.1] * 1024, created_at=now,
+    )]
+
+    async def fake_retrieve(db, workspace_id, user_id, request, **_kwargs):
+        return RetrievalResponse(
+            workspace_id=workspace_id, query=request.query,
+            results=[RetrievedChunk(
+                chunk_id=chunk_id, document_id=doc_id, content="Exam is on Friday.",
+                page_number_start=1, page_number_end=1, chunk_index=0,
+                final_rank=1, passed_relevance_gate=True, retrieval_sources=["dense"],
+            )],
+            total_results=1, has_sufficient_evidence=True,
+            relevance_threshold=0.35, routing_path="FAST",
+            timings=RetrievalTimingMetrics(
+                query_embedding_ms=0, dense_retrieval_ms=0, lexical_retrieval_ms=0,
+                rrf_ms=0, rerank_ms=0, total_retrieval_ms=0,
+            ),
+        )
+
+    monkeypatch.setattr(RetrievalService, "retrieve", fake_retrieve)
+
+    def _make_service_db():
+        row = {"generation_id": uuid.uuid4(), "state": "queued", "user_message_id": uuid.uuid4(), "reused": False}
+        result = SimpleNamespace(mappings=lambda: SimpleNamespace(one=lambda: row))
+        sync_session = _ServiceRoleSyncSession()
+        sync_session.info.update({"_backend_service_role_session": True, "_verified_user_id": user.id})
+        return SimpleNamespace(
+            sync_session=sync_session, execute=AsyncMock(return_value=result),
+            commit=AsyncMock(), rollback=AsyncMock(),
+        )
+
+    try:
+        # 1. Explicit document selection
+        prep_explicit = await context.prepare_generation_context(
+            None, conversation_id=conv_id, user_id=user.id,
+            query="When is the exam?", chat_mode_str="Detailed Guidance",
+            workspace_id=ws_id, document_id=doc_id, active_document_id=None,
+            provider=MockLLMProvider(),
+        )
+        assert prep_explicit["resolved_document_id"] == doc_id
+        accepted = await context.accept_generation_snapshot(
+            _make_service_db(), generation_id=uuid.uuid4(), conversation_id=conv_id,
+            current_user=user, expected_conversation_version=0,
+            fingerprint=prep_explicit["fingerprint"], content="When is the exam?",
+            normalized_mode=prep_explicit["normalized_mode"], workspace_id=ws_id,
+            document_id=doc_id, active_document_id=None,
+            prepared=prep_explicit["prepared"], resolved_document_id=prep_explicit["resolved_document_id"],
+        )
+        assert accepted["state"] == "queued"
+
+        # 2. Implicit document selection by filename
+        prep_filename = await context.prepare_generation_context(
+            None, conversation_id=conv_id, user_id=user.id,
+            query="Check Syllabus.pdf for exam date", chat_mode_str="Detailed Guidance",
+            workspace_id=ws_id, document_id=None, active_document_id=None,
+            provider=MockLLMProvider(),
+        )
+        assert prep_filename["resolved_document_id"] == doc_id
+        accepted_fn = await context.accept_generation_snapshot(
+            _make_service_db(), generation_id=uuid.uuid4(), conversation_id=conv_id,
+            current_user=user, expected_conversation_version=0,
+            fingerprint=prep_filename["fingerprint"], content="Check Syllabus.pdf for exam date",
+            normalized_mode=prep_filename["normalized_mode"], workspace_id=ws_id,
+            document_id=None, active_document_id=None,
+            prepared=prep_filename["prepared"], resolved_document_id=prep_filename["resolved_document_id"],
+        )
+        assert accepted_fn["state"] == "queued"
+
+        # 3. Implicit document selection inferred from conversation history
+        hist_msg = Message(
+            id=uuid.uuid4(), conversation_id=conv_id, role="assistant",
+            content="See Syllabus.pdf", citations=[{"document_id": str(doc_id)}],
+            generation_status="completed", created_at=now,
+        )
+        _IN_MEMORY_MESSAGES[hist_msg.id] = hist_msg
+        prep_history = await context.prepare_generation_context(
+            None, conversation_id=conv_id, user_id=user.id,
+            query="Explain more from this document", chat_mode_str="Detailed Guidance",
+            workspace_id=ws_id, document_id=None, active_document_id=None,
+            provider=MockLLMProvider(),
+        )
+        assert prep_history["resolved_document_id"] == doc_id
+        accepted_hist = await context.accept_generation_snapshot(
+            _make_service_db(), generation_id=uuid.uuid4(), conversation_id=conv_id,
+            current_user=user, expected_conversation_version=0,
+            fingerprint=prep_history["fingerprint"], content="Explain more from this document",
+            normalized_mode=prep_history["normalized_mode"], workspace_id=ws_id,
+            document_id=None, active_document_id=None,
+            prepared=prep_history["prepared"], resolved_document_id=prep_history["resolved_document_id"],
+        )
+        assert accepted_hist["state"] == "queued"
+
+        # 4. Genuinely mismatched document selection MUST still be rejected
+        with pytest.raises(context.SnapshotPreparationError, match="document selection"):
+            await context.accept_generation_snapshot(
+                _make_service_db(), generation_id=uuid.uuid4(), conversation_id=conv_id,
+                current_user=user, expected_conversation_version=0,
+                fingerprint=prep_filename["fingerprint"], content="Check Syllabus.pdf for exam date",
+                normalized_mode=prep_filename["normalized_mode"], workspace_id=ws_id,
+                document_id=None, active_document_id=None,
+                prepared=prep_filename["prepared"], resolved_document_id=other_doc_id,
+            )
+        with pytest.raises(context.SnapshotPreparationError, match="document selection"):
+            await context.accept_generation_snapshot(
+                _make_service_db(), generation_id=uuid.uuid4(), conversation_id=conv_id,
+                current_user=user, expected_conversation_version=0,
+                fingerprint=prep_filename["fingerprint"], content="Check Syllabus.pdf for exam date",
+                normalized_mode=prep_filename["normalized_mode"], workspace_id=ws_id,
+                document_id=None, active_document_id=None,
+                prepared=prep_filename["prepared"], resolved_document_id=None,
+            )
+    finally:
+        _IN_MEMORY_WORKSPACES.pop(ws_id, None)
+        _IN_MEMORY_CONVERSATIONS.pop(conv_id, None)
+        _IN_MEMORY_DOCUMENTS.pop(doc_id, None)
+        _IN_MEMORY_CHUNKS.pop(doc_id, None)
+        for mid in [k for k, v in _IN_MEMORY_MESSAGES.items() if v.conversation_id == conv_id]:
+            _IN_MEMORY_MESSAGES.pop(mid, None)
+
+
+@pytest.mark.asyncio
+async def test_accept_generation_snapshot_rejects_mismatched_resolved_ref_when_resolved_doc_id_omitted():
+    """L-1 regression: explicit document_id rejects mismatched resolved_document_references even when resolved_document_id is omitted."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.core.security import AuthenticatedUser
+    from app.db.session import _ServiceRoleSyncSession
+    from app.llm import MockLLMProvider
+
+    user = AuthenticatedUser(id=uuid.uuid4())
+    ws_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    explicit_doc_id = uuid.uuid4()
+    mismatched_doc_id = uuid.uuid4()
+
+    def _make_service_db():
+        row = {"generation_id": uuid.uuid4(), "state": "queued", "user_message_id": uuid.uuid4(), "reused": False}
+        result = SimpleNamespace(mappings=lambda: SimpleNamespace(one=lambda: row))
+        sync_session = _ServiceRoleSyncSession()
+        sync_session.info.update({"_backend_service_role_session": True, "_verified_user_id": user.id})
+        return SimpleNamespace(
+            sync_session=sync_session, execute=AsyncMock(return_value=result),
+            commit=AsyncMock(), rollback=AsyncMock(),
+        )
+
+    query = "Summarize Syllabus.pdf"
+    fp = context.request_fingerprint(
+        content=query, mode="Detailed Guidance", workspace_id=ws_id,
+        document_id=explicit_doc_id, active_document_id=None,
+    )
+    mismatched_raw = {
+        "original_request": query,
+        "normalized_mode": "Detailed Guidance",
+        "workspace_id": str(ws_id),
+        "selected_document_ids": [str(explicit_doc_id)],
+        "history": [],
+        "resolved_document_references": {
+            "document_id": str(mismatched_doc_id),
+            "resolution": "filename",
+        },
+        "generation_path": "document",
+        "system_instruction": "Answer from evidence.",
+        "prompt_plan": [{"stage": "final", "prompt": "Prompt", "max_output_tokens": 512}],
+        "evidence": [],
+        "routing_decisions": {"route": "FAST", "evidence_sufficient": True},
+        "citation_sources": [],
+        "web_results": [],
+        "solver_output": None,
+        "whole_document_source_chunks": [],
+        "whole_document_summary_plan": None,
+    }
+    prepared_mismatch = context.prepare_snapshot(mismatched_raw, provider=MockLLMProvider())
+
+    # Omit resolved_document_id (default _UNSET) — must still reject mismatched reference.
+    with pytest.raises(context.SnapshotPreparationError, match="document selection"):
+        await context.accept_generation_snapshot(
+            _make_service_db(),
+            generation_id=uuid.uuid4(),
+            conversation_id=conv_id,
+            current_user=user,
+            expected_conversation_version=0,
+            fingerprint=fp,
+            content=query,
+            normalized_mode="Detailed Guidance",
+            workspace_id=ws_id,
+            document_id=explicit_doc_id,
+            active_document_id=None,
+            prepared=prepared_mismatch,
+        )
+
+    # Matching reference with resolved_document_id omitted remains accepted.
+    matching_raw = dict(mismatched_raw)
+    matching_raw["resolved_document_references"] = {
+        "document_id": str(explicit_doc_id),
+        "resolution": "explicit",
+    }
+    prepared_match = context.prepare_snapshot(matching_raw, provider=MockLLMProvider())
+    accepted = await context.accept_generation_snapshot(
+        _make_service_db(),
+        generation_id=uuid.uuid4(),
+        conversation_id=conv_id,
+        current_user=user,
+        expected_conversation_version=0,
+        fingerprint=fp,
+        content=query,
+        normalized_mode="Detailed Guidance",
+        workspace_id=ws_id,
+        document_id=explicit_doc_id,
+        active_document_id=None,
+        prepared=prepared_match,
+    )
+    assert accepted["state"] == "queued"

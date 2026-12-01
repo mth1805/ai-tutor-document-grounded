@@ -6,8 +6,10 @@ serializes, hashes, and atomically accepts those inputs through the C2 RPC.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any, Literal
 
@@ -21,6 +23,47 @@ from app.db.session import is_service_role_session
 from app.llm.generation_config import GenerationConfiguration
 from app.llm.factory import capture_generation_configuration, get_llm_provider
 from app.services.ingestion.chunker import StructureAwareChunker
+
+logger = logging.getLogger(__name__)
+_UNSET: Any = object()
+
+
+def _resolve_selected_document_ids(
+    *,
+    document_id: uuid.UUID | None,
+    active_document_id: uuid.UUID | None,
+) -> list[str]:
+    """Deterministically assemble deduplicated request-selected document IDs.
+
+    Must exactly match PostgreSQL ``create_chat_generation_with_snapshot``:
+    ``unnest(ARRAY[p_document_id, p_active_document_id])``.
+    Implicitly resolved documents belong in ``resolved_document_references``.
+    """
+    return list(dict.fromkeys(
+        str(value)
+        for value in (document_id, active_document_id)
+        if value is not None
+    ))
+
+
+def _document_resolution_kind(
+    *,
+    query: str,
+    document_id: uuid.UUID | None,
+    active_document_id: uuid.UUID | None,
+    resolved_document_id: uuid.UUID | None,
+) -> str:
+    """Classify how the resolved document reference was selected."""
+    if resolved_document_id is None:
+        return "none"
+    if document_id is not None and resolved_document_id == document_id:
+        return "explicit"
+    from app.services.document_reference import DocumentReferenceResolver
+    if DocumentReferenceResolver.has_explicit_filename(query):
+        return "filename"
+    if active_document_id is not None and resolved_document_id == active_document_id:
+        return "active"
+    return "history"
 
 
 SNAPSHOT_VERSION = 2
@@ -414,9 +457,20 @@ def _validate_summary_plan(
         map_output != expected_map_output or final_output != settings.LLM_MAX_OUTPUT_TOKENS
     ):
         raise SnapshotPreparationError("Summary output budgets differ from the prepared runtime configuration")
-    selected_ids = {str(item) for item in snapshot.selected_document_ids}
-    if str(plan.get("document_id")) not in selected_ids:
-        raise SnapshotPreparationError("Summary document differs from the accepted document selection")
+    plan_doc_id = str(plan.get("document_id") or "")
+    resolved_ref = snapshot.resolved_document_references or {}
+    resolved_ref_doc_id = resolved_ref.get("document_id")
+    selected_ids = [str(item) for item in snapshot.selected_document_ids]
+    if not plan_doc_id or resolved_ref_doc_id != plan_doc_id:
+        raise SnapshotPreparationError("Summary document differs from the resolved document reference")
+    if selected_ids and plan_doc_id not in selected_ids:
+        from app.services.document_reference import DocumentReferenceResolver
+
+        if not (
+            DocumentReferenceResolver.has_explicit_filename(snapshot.original_request)
+            and resolved_ref.get("resolution") == "filename"
+        ):
+            raise SnapshotPreparationError("Summary document differs from the accepted document selection")
     if any(item.get("document_id") != str(plan.get("document_id"))
            or item.get("document_name") != plan.get("document_name") for item in source_items):
         raise SnapshotPreparationError("Summary source identity differs from the planned document")
@@ -658,6 +712,8 @@ async def prepare_generation_context(
 
     # 4. Whole document summary path
     if summary_intent.is_summary and summary_intent.whole_document and resolution.document:
+        from app.services.document_summary_service import DocumentSummaryError, DocumentSummaryService
+
         doc = resolution.document
         chunks = await IngestionService.list_document_chunks(db, doc.id, user_id, workspace_id=workspace_id)
         if not chunks:
@@ -666,19 +722,43 @@ async def prepare_generation_context(
                 "message": "The selected document has no indexed content to summarize.",
                 "normalized_mode": normalized_mode,
             }
-        summary_fields = build_whole_document_summary_snapshot_fields(
-            chunks, doc, query, effective_provider,
+        try:
+            DocumentSummaryService._validate_complete_chunks(chunks, doc, workspace_id, user_id)
+            summary_fields = build_whole_document_summary_snapshot_fields(
+                chunks, doc, query, effective_provider,
+            )
+        except DocumentSummaryError as exc:
+            logger.warning(
+                "whole_document_summary_preparation_rejected document_id=%s category=%s",
+                doc.id,
+                type(exc).__name__,
+            )
+            return {
+                "type": "summary_failed",
+                "message": str(exc),
+                "error_type": type(exc).__name__,
+                "normalized_mode": normalized_mode,
+            }
+        selected_doc_id_strs = _resolve_selected_document_ids(
+            document_id=document_id,
+            active_document_id=active_document_id,
         )
-        selected_doc_ids = [doc.id]
+        selected_doc_ids = [uuid.UUID(d) for d in selected_doc_id_strs]
+        resolution_kind = _document_resolution_kind(
+            query=query,
+            document_id=document_id,
+            active_document_id=active_document_id,
+            resolved_document_id=doc.id,
+        )
         raw_snapshot = {
             "original_request": query,
             "normalized_mode": normalized_mode,
             "workspace_id": str(workspace_id) if workspace_id else None,
-            "selected_document_ids": [str(d) for d in selected_doc_ids],
+            "selected_document_ids": selected_doc_id_strs,
             "history": history_list,
             "resolved_document_references": {
                 "document_id": str(doc.id),
-                "resolution": "whole_document_summary",
+                "resolution": resolution_kind,
             },
             "generation_path": "whole_document_summary",
             "system_instruction": summary_fields["system_instruction"],
@@ -705,6 +785,7 @@ async def prepare_generation_context(
             "normalized_mode": normalized_mode,
             "fingerprint": fingerprint,
             "selected_document_ids": selected_doc_ids,
+            "resolved_document_id": doc.id,
         }
 
     # 5. Hybrid retrieval & Reranking
@@ -759,11 +840,18 @@ async def prepare_generation_context(
                 error_type=type(exc).__name__,
             )
 
-    selected_doc_ids = list(dict.fromkeys(
-        value for value in (document_id, active_document_id) if value is not None
-    ))
-    if resolution.document and resolution.document.id not in selected_doc_ids:
-        selected_doc_ids.append(resolution.document.id)
+    resolved_doc_id = resolution.document.id if resolution.document else None
+    selected_doc_id_strs = _resolve_selected_document_ids(
+        document_id=document_id,
+        active_document_id=active_document_id,
+    )
+    selected_doc_ids = [uuid.UUID(d) for d in selected_doc_id_strs]
+    resolution_kind = _document_resolution_kind(
+        query=query,
+        document_id=document_id,
+        active_document_id=active_document_id,
+        resolved_document_id=resolved_doc_id,
+    )
 
     # 8. Insufficient evidence -> Fallback to web search if enabled
     if not evidence_is_answerable and solver_result is None:
@@ -781,17 +869,31 @@ async def prepare_generation_context(
                 query=query,
                 max_results=settings.TAVILY_MAX_RESULTS,
             )
-        except Exception as wse:
-            logger.error("Web search fallback failed: %s", wse)
+        except WebSearchError as wse:
+            logger.error(
+                "Web search fallback failed (%s): %s",
+                type(wse).__name__,
+                wse.message,
+            )
             return {
-                "type": "insufficient_evidence",
-                "message": INSUFFICIENT_EVIDENCE_MESSAGE,
+                "type": "web_search_failed",
+                "message": f"Web search failed: {wse.message}",
+                "error_type": type(wse).__name__,
+                "normalized_mode": normalized_mode,
+            }
+        except Exception as wse:
+            logger.error("Web search fallback failed (%s): %s", type(wse).__name__, wse)
+            return {
+                "type": "web_search_failed",
+                "message": "An unexpected error occurred during web search.",
+                "error_type": type(wse).__name__,
                 "normalized_mode": normalized_mode,
             }
 
         if not tavily_results:
+            logger.warning("Web search fallback returned zero results")
             return {
-                "type": "insufficient_evidence",
+                "type": "web_search_empty",
                 "message": INSUFFICIENT_EVIDENCE_MESSAGE,
                 "normalized_mode": normalized_mode,
             }
@@ -872,6 +974,7 @@ async def prepare_generation_context(
             "normalized_mode": normalized_mode,
             "fingerprint": fingerprint,
             "selected_document_ids": selected_doc_ids,
+            "resolved_document_id": resolved_doc_id,
         }
 
     # 9. Document RAG Path
@@ -886,7 +989,7 @@ async def prepare_generation_context(
 
     doc_ids = {c.document_id for c in passed_chunks}
     doc_names = await RetrievalService.resolve_document_names(db, doc_ids, user_id) if hasattr(RetrievalService, "resolve_document_names") else {}
-    if not doc_names and db is not None:
+    if not doc_names and doc_ids:
         from app.services.rag_service import RAGService
         doc_names = await RAGService.resolve_document_names(db, doc_ids, user_id)
 
@@ -926,7 +1029,7 @@ async def prepare_generation_context(
             "page_start": s.page_start,
             "page_end": s.page_end,
             "content": s.content,
-            "retrieval_rank": chunk_obj.retrieval_rank if chunk_obj else None,
+            "retrieval_rank": chunk_obj.final_rank if chunk_obj else None,
             "dense_score": chunk_obj.dense_score if chunk_obj else None,
             "lexical_score": chunk_obj.lexical_score if chunk_obj else None,
             "rrf_score": chunk_obj.rrf_score if chunk_obj else None,
@@ -949,7 +1052,7 @@ async def prepare_generation_context(
         "history": history_list,
         "resolved_document_references": {
             "document_id": str(resolution.document.id) if resolution.document else None,
-            "resolution": "document",
+            "resolution": resolution_kind,
         },
         "generation_path": "document",
         "system_instruction": assembled.system_instruction,
@@ -987,6 +1090,7 @@ async def prepare_generation_context(
         "normalized_mode": normalized_mode,
         "fingerprint": fingerprint,
         "selected_document_ids": selected_doc_ids,
+        "resolved_document_id": resolved_doc_id,
     }
 
 
@@ -1004,6 +1108,7 @@ async def accept_generation_snapshot(
     document_id: uuid.UUID | None,
     active_document_id: uuid.UUID | None,
     prepared: PreparedSnapshot,
+    resolved_document_id: uuid.UUID | None | Any = _UNSET,
 ) -> dict[str, Any]:
     """Atomically accept a snapshot using a verified identity and service-role session.
 
@@ -1036,9 +1141,25 @@ async def accept_generation_snapshot(
         content=content, mode=normalized_mode, workspace_id=workspace_id,
         document_id=document_id, active_document_id=active_document_id,
     )).decode("utf-8")
-    selected_ids = list(dict.fromkeys(
-        str(value) for value in (document_id, active_document_id) if value is not None
-    ))
+    selected_ids = _resolve_selected_document_ids(
+        document_id=document_id,
+        active_document_id=active_document_id,
+    )
+    resolved_ref_doc_id = (prepared.payload.get("resolved_document_references") or {}).get("document_id")
+    if document_id is not None and resolved_ref_doc_id is not None and str(resolved_ref_doc_id) != str(document_id):
+        raise SnapshotPreparationError(
+            "Prepared context does not match the accepted request or document selection"
+        )
+    if resolved_document_id is not _UNSET:
+        expected_resolved = str(resolved_document_id) if resolved_document_id is not None else None
+        if resolved_ref_doc_id != expected_resolved:
+            raise SnapshotPreparationError(
+                "Prepared context does not match the accepted request or document selection"
+            )
+        if document_id is not None and resolved_document_id is not None and document_id != resolved_document_id:
+            raise SnapshotPreparationError(
+                "Prepared context does not match the accepted request or document selection"
+            )
     if (
         prepared.payload.get("original_request") != content
         or prepared.payload.get("normalized_mode") != normalized_mode

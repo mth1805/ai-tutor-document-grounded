@@ -11,6 +11,7 @@ Design constraints
   * `dispatching`
   * `running`
   * `completed`
+  * `incomplete`
   * `failed`
   * `interrupted`
 - Raw partial model tokens and prompt internals are never exposed.
@@ -167,13 +168,15 @@ async def stream_generation_lifecycle(
                 msg_content = ""
                 citations: list[dict[str, Any]] = []
                 generation_status = current_state
+                generation_metadata: dict[str, Any] | None = None
+                web_sources: list[dict[str, Any]] = []
 
                 if asst_msg_id:
                     try:
                         async with effective_session_factory() as db:
                             msg_result = await db.execute(
                                 text(
-                                    "SELECT id, content, citations, generation_status "
+                                    "SELECT id, content, citations, generation_status, generation_metadata "
                                     "FROM public.messages WHERE id = :msg_id"
                                 ),
                                 {"msg_id": str(asst_msg_id)},
@@ -190,6 +193,18 @@ async def stream_generation_lifecycle(
                                     except Exception:
                                         citations = []
                                 generation_status = msg_row["generation_status"] or current_state
+                                raw_meta = msg_row.get("generation_metadata")
+                                if isinstance(raw_meta, dict):
+                                    generation_metadata = raw_meta
+                                elif isinstance(raw_meta, str):
+                                    try:
+                                        parsed_meta = json.loads(raw_meta)
+                                        if isinstance(parsed_meta, dict):
+                                            generation_metadata = parsed_meta
+                                    except Exception:
+                                        generation_metadata = None
+                                if generation_metadata and isinstance(generation_metadata.get("web_sources"), list):
+                                    web_sources = generation_metadata["web_sources"]
                     except Exception as exc:
                         logger.warning(
                             "chat_sse_message_fetch_error generation_id=%s category=%s",
@@ -197,10 +212,20 @@ async def stream_generation_lifecycle(
                             type(exc).__name__,
                         )
 
-                # Map terminal event name
+                # Map terminal event name distinctly
+                solver_meta = (
+                    generation_metadata.get("solver")
+                    if generation_metadata and isinstance(generation_metadata.get("solver"), dict)
+                    else None
+                )
+                summary_meta = (
+                    generation_metadata.get("summary")
+                    if generation_metadata and isinstance(generation_metadata.get("summary"), dict)
+                    else None
+                )
                 if current_state == "completed":
                     event_name = "completed"
-                    payload = {
+                    payload: dict[str, Any] = {
                         "generation_id": str(generation_id),
                         "status": "completed",
                         "message_id": str(asst_msg_id) if asst_msg_id else None,
@@ -208,7 +233,35 @@ async def stream_generation_lifecycle(
                         "citations": citations,
                         "generation_status": generation_status,
                     }
-                elif current_state in ("interrupted", "cancel_requested"):
+                    if web_sources:
+                        payload["web_sources"] = web_sources
+                        payload["used_web_fallback"] = True
+                    if solver_meta is not None:
+                        payload["solver"] = solver_meta
+                    if summary_meta is not None:
+                        payload["summary"] = summary_meta
+                    if generation_metadata is not None:
+                        payload["generation_metadata"] = generation_metadata
+                elif current_state == "incomplete":
+                    event_name = "incomplete"
+                    payload = {
+                        "generation_id": str(generation_id),
+                        "status": "incomplete",
+                        "message_id": str(asst_msg_id) if asst_msg_id else None,
+                        "content": msg_content,
+                        "citations": citations,
+                        "generation_status": "incomplete",
+                    }
+                    if web_sources:
+                        payload["web_sources"] = web_sources
+                        payload["used_web_fallback"] = True
+                    if solver_meta is not None:
+                        payload["solver"] = solver_meta
+                    if summary_meta is not None:
+                        payload["summary"] = summary_meta
+                    if generation_metadata is not None:
+                        payload["generation_metadata"] = generation_metadata
+                elif current_state == "interrupted":
                     event_name = "interrupted"
                     payload = {
                         "generation_id": str(generation_id),
@@ -218,6 +271,15 @@ async def stream_generation_lifecycle(
                         "citations": citations,
                         "generation_status": "interrupted",
                     }
+                    if web_sources:
+                        payload["web_sources"] = web_sources
+                        payload["used_web_fallback"] = True
+                    if solver_meta is not None:
+                        payload["solver"] = solver_meta
+                    if summary_meta is not None:
+                        payload["summary"] = summary_meta
+                    if generation_metadata is not None:
+                        payload["generation_metadata"] = generation_metadata
                 else:
                     event_name = "failed"
                     payload = {
@@ -229,6 +291,12 @@ async def stream_generation_lifecycle(
                         "error": msg_content or "The response could not be generated. Please try again.",
                         "generation_status": current_state,
                     }
+                    if solver_meta is not None:
+                        payload["solver"] = solver_meta
+                    if summary_meta is not None:
+                        payload["summary"] = summary_meta
+                    if generation_metadata is not None:
+                        payload["generation_metadata"] = generation_metadata
 
                 yield format_sse(event_name, payload)
                 break
@@ -236,16 +304,26 @@ async def stream_generation_lifecycle(
             # In-flight state change
             if current_state != last_emitted_state:
                 last_emitted_state = current_state
-                event_name = "running" if current_state == "running" else (
-                    "dispatching" if current_state == "dispatching" else "queued"
-                )
-                yield format_sse(
-                    event_name,
-                    {
-                        "generation_id": str(generation_id),
-                        "status": current_state,
-                    },
-                )
+                if current_state == "cancel_requested":
+                    yield format_sse(
+                        "status",
+                        {
+                            "generation_id": str(generation_id),
+                            "status": "cancel_requested",
+                            "message": "Stopping generation...",
+                        },
+                    )
+                else:
+                    event_name = "running" if current_state == "running" else (
+                        "dispatching" if current_state == "dispatching" else "queued"
+                    )
+                    yield format_sse(
+                        event_name,
+                        {
+                            "generation_id": str(generation_id),
+                            "status": current_state,
+                        },
+                    )
 
             await asyncio.sleep(poll_interval)
 

@@ -268,3 +268,49 @@ async def test_8_forwards_only_identifiers_to_modal():
     assert uuid.UUID(args[1]) == dispatch_token
     assert isinstance(args[0], str)
     assert isinstance(args[1], str)
+
+
+@pytest.mark.asyncio
+async def test_9_dispatch_failure_retry_exhaustion_and_stale_protection():
+    """Case 9: When dispatch failure reaches max attempts, RPC records terminal 'failed'.
+
+    Verifies:
+    1. Dispatcher catches spawn failure and reports failure via fail_chat_generation_dispatch.
+    2. When max_attempts is reached, outcome is 'failed' and dispatch() returns False.
+    3. Stale dispatch tokens cannot record modal call IDs or overwrite terminal outcome.
+    """
+    gen_id = uuid.uuid4()
+    dispatch_token = uuid.uuid4()
+    stale_token = uuid.uuid4()
+
+    session_factory, session = _make_mock_session([
+        {"dispatch_token": dispatch_token},
+        {"outcome": "failed"},
+        {"recorded": False},
+        {"outcome": "stale"},
+    ])
+
+    spawn_mock = MagicMock(side_effect=RuntimeError("Modal capacity exhausted"))
+    dispatcher = ChatGenerationDispatcher(
+        session_factory=session_factory,
+        modal_spawner=spawn_mock,
+    )
+
+    success = await dispatcher.dispatch(gen_id)
+
+    assert success is False
+    assert spawn_mock.call_count == 1
+
+    fail_call = session.execute.call_args_list[1]
+    fail_sql = str(fail_call[0][0])
+    fail_params = fail_call[0][1]
+    assert "fail_chat_generation_dispatch" in fail_sql
+    assert fail_params["generation_id"] == str(gen_id)
+    assert fail_params["dispatch_token"] == str(dispatch_token)
+    assert fail_params["max_attempts"] == 5
+
+    recorded = await dispatcher._record_modal_call(gen_id, stale_token, "late-modal-id")
+    assert recorded is False
+
+    stale_outcome = await dispatcher._fail_dispatch(gen_id, stale_token, "late failure")
+    assert stale_outcome == "stale"

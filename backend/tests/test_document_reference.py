@@ -134,8 +134,8 @@ def test_ambiguous_clarification_streams_and_persists(pipeline):
     response = client.post(f"/api/v1/conversations/{cid}/chat", headers=HEADERS_A,
                            json={"content": "tóm tắt file này"})
     emitted = events(response.text)
-    final = next(data for name, data in emitted if name == "done")
-    assert any(name == "token" for name, _ in emitted)
+    assert any(name == "accepted" for name, _ in emitted)
+    final = next(data for name, data in emitted if name == "completed")
     assert "Transformer.pdf" in final["content"] and "Attention.pdf" in final["content"]
     assert "Bạn muốn" in final["content"] and not pipeline
     history = client.get(f"/api/v1/conversations/{cid}/messages", headers=HEADERS_A).json()
@@ -243,12 +243,12 @@ def test_selected_document_math_and_citations_stream(monkeypatch, pipeline):
     response = client.post(f"/api/v1/conversations/{cid}/chat", headers=HEADERS_A, json={
         "content": "giải bài 3 trong file này", "active_document_id": str(doc.id), "chat_mode": "Full Solution"})
     emitted = events(response.text)
-    final = next(data for name, data in emitted if name == "done")
+    assert any(name == "accepted" for name, _ in emitted)
+    final = next(data for name, data in emitted if name == "completed")
     assert final["solver"]["verified"] and final["solver"]["used"]
     assert "x ∈ {2, 3}" in final["content"]
     assert "[Doc: Exercises.pdf, p. 3]" in final["content"]
     assert final["citations"][0]["document_id"] == str(doc.id)
-    assert len([1 for name, _ in emitted if name == "token"]) >= 3
     history = client.get(f"/api/v1/conversations/{cid}/messages", headers=HEADERS_A).json()
     assert history[-1]["citations"] == final["citations"]
 

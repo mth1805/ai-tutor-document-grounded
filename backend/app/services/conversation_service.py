@@ -1,8 +1,12 @@
+import json
 import uuid
-from datetime import datetime, timezone
-from typing import List, Optional
-from sqlalchemy import select, update, delete
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional, Tuple
+from sqlalchemy import select, update, delete, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.security import AuthenticatedUser
+from app.db.session import is_service_role_session
 from app.models.workspace import Workspace
 from app.models.conversation import Conversation
 from app.models.message import Message
@@ -17,6 +21,15 @@ _IN_MEMORY_MESSAGES: dict[uuid.UUID, Message] = {}
 _SUPPORTED_GENERATION_STATUSES = frozenset(
     {"completed", "incomplete", "interrupted", "blocked", "failed", "unverified"}
 )
+
+
+class ActiveGenerationConflictError(Exception):
+    """Raised when a conversation already has an active generation run."""
+
+
+def _dbapi_sqlstate(exc: BaseException) -> Optional[str]:
+    orig = getattr(exc, "orig", None)
+    return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
 
 
 class ConversationService:
@@ -236,3 +249,183 @@ class ConversationService:
         _IN_MEMORY_MESSAGES[message.id] = message
         conversation.updated_at = now
         return message
+
+    @staticmethod
+    async def create_message_pair(
+        db: Optional[AsyncSession],
+        conversation_id: uuid.UUID,
+        user_id: uuid.UUID,
+        user_data: MessageCreate,
+        assistant_data: MessageCreate,
+        *,
+        assistant_generation_status: str,
+        assistant_generation_metadata: Optional[dict] = None,
+    ) -> Optional[Tuple[Message, Message]]:
+        """Atomically persist a user + assistant message pair in a single transaction."""
+        if assistant_generation_status not in _SUPPORTED_GENERATION_STATUSES:
+            raise ValueError(
+                "Assistant messages require a supported generation_status"
+            )
+
+        conversation = await ConversationService.get_conversation(
+            db, conversation_id, user_id
+        )
+        if not conversation:
+            return None
+
+        now = datetime.now(timezone.utc)
+        user_msg = Message(
+            id=uuid.uuid4(),
+            conversation_id=conversation_id,
+            role="user",
+            content=user_data.content.strip(),
+            citations=[],
+            generation_status=None,
+            generation_metadata=None,
+            created_at=now,
+        )
+        assistant_msg = Message(
+            id=uuid.uuid4(),
+            conversation_id=conversation_id,
+            role="assistant",
+            content=assistant_data.content.strip(),
+            citations=getattr(assistant_data, "citations", []) or [],
+            generation_status=assistant_generation_status,
+            generation_metadata=assistant_generation_metadata,
+            created_at=now + timedelta(microseconds=1),
+        )
+
+        if db is not None:
+            try:
+                db.add(user_msg)
+                db.add(assistant_msg)
+                conversation.updated_at = assistant_msg.created_at
+                await db.commit()
+                await db.refresh(user_msg)
+                await db.refresh(assistant_msg)
+                return user_msg, assistant_msg
+            except Exception:
+                await db.rollback()
+                raise
+
+        _IN_MEMORY_MESSAGES[user_msg.id] = user_msg
+        _IN_MEMORY_MESSAGES[assistant_msg.id] = assistant_msg
+        conversation.updated_at = assistant_msg.created_at
+        return user_msg, assistant_msg
+
+    @staticmethod
+    async def create_direct_reply_message_pair(
+        service_db: Optional[AsyncSession],
+        conversation_id: uuid.UUID,
+        current_user: AuthenticatedUser,
+        user_data: MessageCreate,
+        assistant_data: MessageCreate,
+        *,
+        assistant_generation_status: str,
+        assistant_generation_metadata: Optional[dict] = None,
+    ) -> Optional[Tuple[Message, Message]]:
+        """Atomically fence active generations and persist a direct-reply message pair.
+
+        In PostgreSQL mode, executes public.create_direct_chat_reply_messages under a
+        service-role session bound to the verified user so the conversation row lock
+        (FOR UPDATE), active-run check, and both message inserts occur in one transaction.
+        """
+        if assistant_generation_status not in _SUPPORTED_GENERATION_STATUSES:
+            raise ValueError(
+                "Assistant messages require a supported generation_status"
+            )
+
+        user_content = user_data.content.strip()
+        assistant_content = assistant_data.content.strip()
+        citations = getattr(assistant_data, "citations", []) or []
+
+        if service_db is None:
+            return await ConversationService.create_message_pair(
+                db=None,
+                conversation_id=conversation_id,
+                user_id=current_user.id,
+                user_data=user_data,
+                assistant_data=assistant_data,
+                assistant_generation_status=assistant_generation_status,
+                assistant_generation_metadata=assistant_generation_metadata,
+            )
+
+        if not is_service_role_session(service_db):
+            raise PermissionError(
+                "Direct reply persistence requires the backend service-role session"
+            )
+        if service_db.sync_session.info.get("_verified_user_id") != current_user.id:
+            raise PermissionError(
+                "Service-role session is not bound to the verified user"
+            )
+
+        try:
+            row = (
+                await service_db.execute(
+                    text(
+                        "SELECT user_message_id, assistant_message_id "
+                        "FROM public.create_direct_chat_reply_messages("
+                        "    :conversation_id, :user_id, :user_content, :assistant_content, "
+                        "    CAST(:assistant_citations AS jsonb), :assistant_generation_status, "
+                        "    CAST(:assistant_generation_metadata AS jsonb)"
+                        ")"
+                    ),
+                    {
+                        "conversation_id": conversation_id,
+                        "user_id": current_user.id,
+                        "user_content": user_content,
+                        "assistant_content": assistant_content,
+                        "assistant_citations": json.dumps(citations),
+                        "assistant_generation_status": assistant_generation_status,
+                        "assistant_generation_metadata": (
+                            json.dumps(assistant_generation_metadata)
+                            if assistant_generation_metadata is not None
+                            else None
+                        ),
+                    },
+                )
+            ).mappings().one()
+            await service_db.commit()
+        except DBAPIError as exc:
+            await service_db.rollback()
+            sqlstate = _dbapi_sqlstate(exc)
+            if sqlstate == "PZ001" or "ACTIVE_GENERATION_EXISTS" in str(exc):
+                raise ActiveGenerationConflictError(
+                    "An active generation is already in progress for this conversation."
+                ) from exc
+            if sqlstate == "42501":
+                return None
+            raise
+        except ActiveGenerationConflictError:
+            await service_db.rollback()
+            raise
+        except Exception as exc:
+            await service_db.rollback()
+            if "ACTIVE_GENERATION_EXISTS" in str(exc):
+                raise ActiveGenerationConflictError(
+                    "An active generation is already in progress for this conversation."
+                ) from exc
+            raise
+
+        now = datetime.now(timezone.utc)
+        user_msg = Message(
+            id=uuid.UUID(str(row["user_message_id"])),
+            conversation_id=conversation_id,
+            role="user",
+            content=user_content,
+            citations=[],
+            generation_status=None,
+            generation_metadata=None,
+            created_at=now,
+        )
+        assistant_msg = Message(
+            id=uuid.UUID(str(row["assistant_message_id"])),
+            conversation_id=conversation_id,
+            role="assistant",
+            content=assistant_content,
+            citations=citations,
+            generation_status=assistant_generation_status,
+            generation_metadata=assistant_generation_metadata,
+            created_at=now + timedelta(microseconds=1),
+        )
+        return user_msg, assistant_msg

@@ -10,9 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import AuthenticatedUser, get_current_user
 from app.db.session import get_db, service_role_session
+from app.models.message import Message
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.schemas.message import MessageCreate
-from app.services.conversation_service import ConversationService
+from app.services.conversation_service import (
+    ActiveGenerationConflictError,
+    ConversationService,
+)
 from app.services.rag_service import RAGService
 from app.services.document_reference import DocumentReferenceResolver
 from app.services.chat_generation_context import (
@@ -24,8 +28,58 @@ from app.services.chat_generation_sse import format_sse, stream_generation_lifec
 from app.rag.prompt_builder import ChatMode
 
 logger = logging.getLogger(__name__)
+_DEFAULT_SERVICE_ROLE_SESSION = service_role_session
 
 router = APIRouter(prefix="/conversations/{conversation_id}/chat", tags=["chat"])
+
+
+async def _persist_direct_reply_messages(
+    db: Optional[AsyncSession],
+    conversation_id: uuid.UUID,
+    current_user: AuthenticatedUser,
+    user_content: str,
+    assistant_content: str,
+    *,
+    assistant_generation_status: str,
+    assistant_generation_metadata: Optional[dict] = None,
+) -> tuple[Message, Message]:
+    """Atomically fence active generations and persist a direct-reply message pair."""
+    user_data = MessageCreate(role="user", content=user_content)
+    assistant_data = MessageCreate(role="assistant", content=assistant_content, citations=[])
+    try:
+        if db is None and service_role_session is _DEFAULT_SERVICE_ROLE_SESSION:
+            pair = await ConversationService.create_direct_reply_message_pair(
+                service_db=None,
+                conversation_id=conversation_id,
+                current_user=current_user,
+                user_data=user_data,
+                assistant_data=assistant_data,
+                assistant_generation_status=assistant_generation_status,
+                assistant_generation_metadata=assistant_generation_metadata,
+            )
+        else:
+            async with service_role_session(verified_user=current_user) as service_db:
+                pair = await ConversationService.create_direct_reply_message_pair(
+                    service_db=service_db,
+                    conversation_id=conversation_id,
+                    current_user=current_user,
+                    user_data=user_data,
+                    assistant_data=assistant_data,
+                    assistant_generation_status=assistant_generation_status,
+                    assistant_generation_metadata=assistant_generation_metadata,
+                )
+    except ActiveGenerationConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    if pair is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found or unauthorized.",
+        )
+    return pair
 
 
 @router.post(
@@ -86,21 +140,16 @@ async def stream_chat_message(
         active_document_id=payload.active_document_id,
     )
 
-    # If direct clarification or insufficient evidence: persist user message and assistant message, return completed SSE
+    # If direct clarification or deterministic insufficient evidence: fence active generation and persist atomically
     if prep_result["type"] in ("clarification", "insufficient_evidence"):
-        user_msg = await ConversationService.create_message(
-            db=db,
-            conversation_id=conversation_id,
-            user_id=current_user.id,
-            data=MessageCreate(role="user", content=payload.content),
-        )
         reply_content = prep_result["message"]
-        asst_msg = await ConversationService.create_message(
+        _, asst_msg = await _persist_direct_reply_messages(
             db=db,
             conversation_id=conversation_id,
-            user_id=current_user.id,
-            data=MessageCreate(role="assistant", content=reply_content, citations=[]),
-            generation_status="completed",
+            current_user=current_user,
+            user_content=payload.content,
+            assistant_content=reply_content,
+            assistant_generation_status="completed",
         )
 
         async def _direct_stream():
@@ -128,6 +177,50 @@ async def stream_chat_message(
             },
         )
 
+    # If web search fallback or whole-document summary preparation failed: fence active generation and persist atomically
+    if prep_result["type"] in ("web_search_failed", "web_search_empty", "summary_failed"):
+        reply_content = prep_result["message"]
+        failure_metadata = (
+            {"error_type": prep_result["error_type"]}
+            if prep_result.get("error_type")
+            else None
+        )
+        _, asst_msg = await _persist_direct_reply_messages(
+            db=db,
+            conversation_id=conversation_id,
+            current_user=current_user,
+            user_content=payload.content,
+            assistant_content=reply_content,
+            assistant_generation_status="failed",
+            assistant_generation_metadata=failure_metadata,
+        )
+
+        async def _web_fallback_failed_stream():
+            dummy_gen_id = str(uuid.uuid4())
+            yield format_sse("accepted", {"generation_id": dummy_gen_id, "status": "accepted"})
+            failed_payload = {
+                "generation_id": dummy_gen_id,
+                "status": "failed",
+                "message_id": str(asst_msg.id),
+                "content": reply_content,
+                "citations": [],
+                "error": reply_content,
+                "generation_status": "failed",
+            }
+            if failure_metadata is not None:
+                failed_payload["generation_metadata"] = failure_metadata
+            yield format_sse("failed", failed_payload)
+
+        return StreamingResponse(
+            _web_fallback_failed_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     # 5. Snapshot acceptance: create generation run and snapshot atomically via service_role RPC
     prepared = prep_result["prepared"]
     generation_id = uuid.uuid4()
@@ -146,6 +239,7 @@ async def stream_chat_message(
             document_id=payload.document_id,
             active_document_id=payload.active_document_id,
             prepared=prepared,
+            resolved_document_id=prep_result.get("resolved_document_id"),
         )
 
     # 6. Immediate asynchronous dispatch trigger (fire-and-forget task)

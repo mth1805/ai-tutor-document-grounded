@@ -26,6 +26,7 @@ MIGRATIONS = (
     "20261123120000_restrict_chat_generation_acceptance_and_add_worker_status.sql",
     "20261124120000_version_immutable_generation_configuration.sql",
     "20261125120000_add_get_due_queued_chat_generations.sql",
+    "20261126120000_add_atomic_direct_chat_reply_rpc.sql",
 )
 
 
@@ -327,6 +328,7 @@ async def _install_worker_integration_schema(connection, schema: str, migration_
         role varchar(32) NOT NULL CHECK (role IN ('user','assistant','system')),
         content text NOT NULL, citations jsonb DEFAULT '[]'::jsonb,
         generation_status varchar(16), generation_metadata jsonb,
+        created_at timestamptz NOT NULL DEFAULT timezone('utc'::text, now()),
         CHECK ((role = 'assistant' AND generation_status IN
             ('completed','incomplete','interrupted','blocked','failed','unverified'))
             OR (role <> 'assistant' AND generation_status IS NULL))
@@ -623,6 +625,7 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                 role varchar(32) NOT NULL CHECK (role IN ('user','assistant','system')),
                 content text NOT NULL, citations jsonb DEFAULT '[]'::jsonb,
                 generation_status varchar(16), generation_metadata jsonb,
+                created_at timestamptz NOT NULL DEFAULT timezone('utc'::text, now()),
                 CHECK ((role = 'assistant' AND generation_status IN
                     ('completed','incomplete','interrupted','blocked','failed','unverified'))
                     OR (role <> 'assistant' AND generation_status IS NULL))
@@ -2830,6 +2833,837 @@ async def test_recover_stale_running_workers_lease_renewal_postgres_integration(
             assert run["worker_epoch"] == worker_epoch
 
     finally:
+        await engine.dispose()
+        if schema_created:
+            cleanup_engine = create_async_engine(database_url)
+            try:
+                async with cleanup_engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                    assert await connection.scalar(text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=:schema)"
+                    ), {"schema": schema}) is False
+            finally:
+                await cleanup_engine.dispose()
+
+
+class _IsolatedAcceptanceSession:
+    """Service-role session bound to a verified user that targets an isolated PG schema."""
+
+    def __init__(self, engine, schema: str, verified_user_id: uuid.UUID):
+        from app.db.session import _ServiceRoleSyncSession
+
+        self.engine = engine
+        self.schema = schema
+        self.sync_session = _ServiceRoleSyncSession()
+        self.sync_session.info["_backend_service_role_session"] = True
+        self.sync_session.info["_verified_user_id"] = verified_user_id
+        self.connection = None
+        self.transaction = None
+
+    async def __aenter__(self):
+        self.connection = await self.engine.connect()
+        self.transaction = await self.connection.begin()
+        await _as_role(self.connection, "service_role")
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        try:
+            if self.transaction is not None and self.transaction.is_active:
+                await self.transaction.rollback()
+        finally:
+            await self.connection.close()
+
+    async def execute(self, statement, params=None):
+        sql = str(statement).replace(
+            "public.create_chat_generation_with_snapshot",
+            f'"{self.schema}".create_chat_generation_with_snapshot',
+        ).replace(
+            "public.create_direct_chat_reply_messages",
+            f'"{self.schema}".create_direct_chat_reply_messages',
+        )
+        return await self.connection.execute(text(sql), params or {})
+
+    async def commit(self):
+        await self.transaction.commit()
+
+    async def rollback(self):
+        if self.transaction is not None and self.transaction.is_active:
+            await self.transaction.rollback()
+
+
+@pytest.mark.asyncio
+async def test_document_selection_acceptance_postgres_rpc_integration():
+    """C1 PostgreSQL RPC integration: explicit, filename, history, filename-override, and mismatch rejection."""
+    from types import SimpleNamespace
+    from app.core.security import AuthenticatedUser
+    from app.llm import MockLLMProvider
+    from app.services import chat_generation_context as ctx
+
+    database_url = os.environ.get("RLS_TEST_DATABASE_URL", "").strip()
+    if not database_url:
+        pytest.skip("Set RLS_TEST_DATABASE_URL to run document selection RPC integration")
+    _validate_rls_test_target(
+        database_url,
+        os.environ.get("RLS_TEST_DATABASE_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_PROJECT_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_DATABASE_ACKNOWLEDGE_DISPOSABLE", "").strip(),
+    )
+
+    schema = f"codex_chat_docsel_{uuid.uuid4().hex}"
+    migration_dir = Path(__file__).resolve().parents[2] / "supabase" / "migrations"
+    engine = create_async_engine(database_url, pool_size=5, max_overflow=2)
+    schema_created = False
+    owner = uuid.uuid4()
+    user = AuthenticatedUser(id=owner)
+    ws_id = uuid.uuid4()
+    doc1_id = uuid.uuid4()
+    doc2_id = uuid.uuid4()
+    chunk1_id = uuid.uuid4()
+    chunk2_id = uuid.uuid4()
+    provider = MockLLMProvider()
+
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            schema_created = True
+            await _install_worker_integration_schema(connection, schema, migration_dir)
+            await connection.execute(
+                text(f'INSERT INTO "{schema}".workspaces(id, user_id) VALUES (:wid, :uid)'),
+                {"wid": ws_id, "uid": owner},
+            )
+            await connection.execute(
+                text(f'INSERT INTO "{schema}".documents(id, workspace_id, user_id, original_filename) VALUES (:id, :wid, :uid, :name)'),
+                {"id": doc1_id, "wid": ws_id, "uid": owner, "name": "Syllabus.pdf"},
+            )
+            await connection.execute(
+                text(f'INSERT INTO "{schema}".documents(id, workspace_id, user_id, original_filename) VALUES (:id, :wid, :uid, :name)'),
+                {"id": doc2_id, "wid": ws_id, "uid": owner, "name": "Notes.pdf"},
+            )
+            await connection.execute(
+                text(f'''INSERT INTO "{schema}".document_chunks(
+                    id, document_id, workspace_id, user_id, content, page_number_start, page_number_end, token_count
+                ) VALUES (:id, :did, :wid, :uid, :content, 1, 1, 10)'''),
+                {"id": chunk1_id, "did": doc1_id, "wid": ws_id, "uid": owner, "content": "Exam is on Friday."},
+            )
+            await connection.execute(
+                text(f'''INSERT INTO "{schema}".document_chunks(
+                    id, document_id, workspace_id, user_id, content, page_number_start, page_number_end, token_count
+                ) VALUES (:id, :did, :wid, :uid, :content, 1, 1, 10)'''),
+                {"id": chunk2_id, "did": doc2_id, "wid": ws_id, "uid": owner, "content": "Lecture notes."},
+            )
+
+        async def _new_conv() -> uuid.UUID:
+            cid = uuid.uuid4()
+            async with engine.begin() as connection:
+                await _insert_conversation(connection, schema, cid, owner, ws_id)
+            return cid
+
+        def _build_doc_snapshot(query: str, *, doc_id, active_id, resolved_id, resolution_kind: str):
+            selected_ids = ctx._resolve_selected_document_ids(
+                document_id=doc_id, active_document_id=active_id,
+            )
+            raw = {
+                "original_request": query,
+                "normalized_mode": "Detailed Guidance",
+                "workspace_id": str(ws_id),
+                "selected_document_ids": selected_ids,
+                "history": [],
+                "resolved_document_references": {
+                    "document_id": str(resolved_id) if resolved_id else None,
+                    "resolution": resolution_kind,
+                },
+                "generation_path": "document",
+                "system_instruction": "Answer from evidence.",
+                "prompt_plan": [{
+                    "stage": "final", "prompt": "Evidence prompt", "max_output_tokens": 1024,
+                    "source_indices": [1], "group_index": None, "estimated_input_tokens": None,
+                }],
+                "evidence": [{
+                    "source_index": 1, "document_id": str(doc1_id), "document_name": "Syllabus.pdf",
+                    "chunk_id": str(chunk1_id), "page_start": 1, "page_end": 1,
+                    "content": "Exam is on Friday.", "token_count": 10, "retrieval_rank": 1,
+                }],
+                "routing_decisions": {"route": "FAST", "evidence_sufficient": True},
+                "citation_sources": [{
+                    "source_index": 1, "document_id": str(doc1_id), "document_name": "Syllabus.pdf",
+                    "chunk_id": str(chunk1_id), "page_start": 1, "page_end": 1,
+                }],
+                "web_results": [],
+                "solver_output": None,
+                "whole_document_source_chunks": [],
+                "whole_document_summary_plan": None,
+            }
+            prepared = ctx.prepare_snapshot(raw, provider=provider)
+            fp = ctx.request_fingerprint(
+                content=query, mode="Detailed Guidance", workspace_id=ws_id,
+                document_id=doc_id, active_document_id=active_id,
+            )
+            return prepared, fp
+
+        # 1. Explicit document selection
+        c1 = await _new_conv()
+        prep1, fp1 = _build_doc_snapshot("When is the exam?", doc_id=doc1_id, active_id=None, resolved_id=doc1_id, resolution_kind="explicit")
+        async with _IsolatedAcceptanceSession(engine, schema, owner) as db:
+            res1 = await ctx.accept_generation_snapshot(
+                db, generation_id=uuid.uuid4(), conversation_id=c1, current_user=user,
+                expected_conversation_version=0, fingerprint=fp1, content="When is the exam?",
+                normalized_mode="Detailed Guidance", workspace_id=ws_id,
+                document_id=doc1_id, active_document_id=None, prepared=prep1,
+                resolved_document_id=doc1_id,
+            )
+            assert res1["state"] == "queued"
+
+        # 2. Filename resolution with both request IDs null
+        c2 = await _new_conv()
+        prep2, fp2 = _build_doc_snapshot("Check Syllabus.pdf for exam date", doc_id=None, active_id=None, resolved_id=doc1_id, resolution_kind="filename")
+        assert prep2.payload["selected_document_ids"] == []
+        assert prep2.payload["resolved_document_references"]["document_id"] == str(doc1_id)
+        async with _IsolatedAcceptanceSession(engine, schema, owner) as db:
+            res2 = await ctx.accept_generation_snapshot(
+                db, generation_id=uuid.uuid4(), conversation_id=c2, current_user=user,
+                expected_conversation_version=0, fingerprint=fp2, content="Check Syllabus.pdf for exam date",
+                normalized_mode="Detailed Guidance", workspace_id=ws_id,
+                document_id=None, active_document_id=None, prepared=prep2,
+                resolved_document_id=doc1_id,
+            )
+            assert res2["state"] == "queued"
+
+        # 3. History-based implicit resolution with both request IDs null
+        c3 = await _new_conv()
+        prep3, fp3 = _build_doc_snapshot("Explain more from this document", doc_id=None, active_id=None, resolved_id=doc1_id, resolution_kind="history")
+        assert prep3.payload["selected_document_ids"] == []
+        async with _IsolatedAcceptanceSession(engine, schema, owner) as db:
+            res3 = await ctx.accept_generation_snapshot(
+                db, generation_id=uuid.uuid4(), conversation_id=c3, current_user=user,
+                expected_conversation_version=0, fingerprint=fp3, content="Explain more from this document",
+                normalized_mode="Detailed Guidance", workspace_id=ws_id,
+                document_id=None, active_document_id=None, prepared=prep3,
+                resolved_document_id=doc1_id,
+            )
+            assert res3["state"] == "queued"
+
+        # 4. Filename resolution overriding a different active document (including whole-document summary!)
+        c4 = await _new_conv()
+        doc1_obj = SimpleNamespace(id=doc1_id, original_filename="Syllabus.pdf")
+        chunk1_obj = SimpleNamespace(
+            id=chunk1_id, document_id=doc1_id, workspace_id=ws_id, user_id=owner,
+            chunk_index=0, page_number_start=1, page_number_end=1,
+            content="Exam is on Friday.", token_count=10,
+        )
+        sum_query = "Summarize Syllabus.pdf"
+        sum_fields = ctx.build_whole_document_summary_snapshot_fields([chunk1_obj], doc1_obj, sum_query, provider)
+        sum_raw = {
+            "original_request": sum_query,
+            "normalized_mode": "Detailed Guidance",
+            "workspace_id": str(ws_id),
+            "selected_document_ids": [str(doc2_id)],
+            "history": [],
+            "resolved_document_references": {"document_id": str(doc1_id), "resolution": "filename"},
+            "generation_path": "whole_document_summary",
+            "system_instruction": sum_fields["system_instruction"],
+            "prompt_plan": sum_fields["prompt_plan"],
+            "evidence": sum_fields["evidence"],
+            "routing_decisions": {"route": "WHOLE_DOCUMENT_SUMMARY", "evidence_sufficient": True},
+            "citation_sources": sum_fields["citation_sources"],
+            "web_results": [],
+            "solver_output": None,
+            "whole_document_source_chunks": sum_fields["whole_document_source_chunks"],
+            "whole_document_summary_plan": sum_fields["whole_document_summary_plan"],
+        }
+        prep4 = ctx.prepare_snapshot(sum_raw, provider=provider)
+        fp4 = ctx.request_fingerprint(
+            content=sum_query, mode="Detailed Guidance", workspace_id=ws_id,
+            document_id=None, active_document_id=doc2_id,
+        )
+        async with _IsolatedAcceptanceSession(engine, schema, owner) as db:
+            res4 = await ctx.accept_generation_snapshot(
+                db, generation_id=uuid.uuid4(), conversation_id=c4, current_user=user,
+                expected_conversation_version=0, fingerprint=fp4, content=sum_query,
+                normalized_mode="Detailed Guidance", workspace_id=ws_id,
+                document_id=None, active_document_id=doc2_id, prepared=prep4,
+                resolved_document_id=doc1_id,
+            )
+            assert res4["state"] == "queued"
+
+        # 5. Genuine mismatch rejection (Python guard AND direct PostgreSQL RPC enforcement)
+        c5 = await _new_conv()
+        async with _IsolatedAcceptanceSession(engine, schema, owner) as db:
+            with pytest.raises(ctx.SnapshotPreparationError, match="document selection"):
+                await ctx.accept_generation_snapshot(
+                    db, generation_id=uuid.uuid4(), conversation_id=c5, current_user=user,
+                    expected_conversation_version=0, fingerprint=fp2, content="Check Syllabus.pdf for exam date",
+                    normalized_mode="Detailed Guidance", workspace_id=ws_id,
+                    document_id=None, active_document_id=None, prepared=prep2,
+                    resolved_document_id=doc2_id,
+                )
+
+        # Direct SQL RPC must also reject a snapshot whose selected_document_ids disagrees with request IDs
+        tampered = dict(prep2.payload)
+        tampered["selected_document_ids"] = [str(doc1_id)]
+        tampered_canonical = ctx.canonical_json_bytes(tampered).decode("utf-8")
+        tampered_hash = hashlib.sha256(tampered_canonical.encode("utf-8")).hexdigest()
+        canonical_req = ctx.canonical_json_bytes(ctx.canonical_request(
+            content="Check Syllabus.pdf for exam date", mode="Detailed Guidance",
+            workspace_id=ws_id, document_id=None, active_document_id=None,
+        )).decode("utf-8")
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role", owner)
+            with pytest.raises(DBAPIError) as exc_info:
+                await connection.execute(text(f"""
+                    SELECT * FROM "{schema}".create_chat_generation_with_snapshot(
+                        :gid, :cid, :uid, 0, :fp, :content, :mode, :wid, NULL, NULL,
+                        2::smallint, CAST(:snap AS jsonb), :chash, :csnap, :creq
+                    )
+                """), {
+                    "gid": uuid.uuid4(), "cid": c5, "uid": owner, "fp": fp2,
+                    "content": "Check Syllabus.pdf for exam date", "mode": "Detailed Guidance",
+                    "wid": ws_id, "snap": tampered_canonical, "chash": tampered_hash,
+                    "csnap": tampered_canonical, "creq": canonical_req,
+                })
+            assert exc_info.value.orig.sqlstate == "22023"
+            assert "snapshot document selection does not match" in str(exc_info.value)
+
+    finally:
+        await engine.dispose()
+        if schema_created:
+            cleanup_engine = create_async_engine(database_url)
+            try:
+                async with cleanup_engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                    assert await connection.scalar(text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=:schema)"
+                    ), {"schema": schema}) is False
+            finally:
+                await cleanup_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_multi_call_whole_document_summary_checkpoint_sequence_postgres_integration(monkeypatch):
+    """C2 PostgreSQL RPC integration: multi-call map/reduce summary persists monotonic checkpoints and completes."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from app.core.config import settings
+    from app.core.security import AuthenticatedUser
+    from app.llm import MockLLMProvider
+    from app.llm.base import GenerationOutcome, GenerationTerminal, GenerationUsage, TextDelta
+    from app.services import chat_generation_context as ctx
+    from app.services.chat_generation_worker import ChatGenerationWorker
+
+    database_url = os.environ.get("RLS_TEST_DATABASE_URL", "").strip()
+    if not database_url:
+        pytest.skip("Set RLS_TEST_DATABASE_URL to run multi-call checkpoint integration")
+    _validate_rls_test_target(
+        database_url,
+        os.environ.get("RLS_TEST_DATABASE_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_PROJECT_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_DATABASE_ACKNOWLEDGE_DISPOSABLE", "").strip(),
+    )
+
+    monkeypatch.setattr(settings, "DOCUMENT_SUMMARY_INPUT_TOKEN_BUDGET", 4000)
+
+    schema = f"codex_chat_multicall_{uuid.uuid4().hex}"
+    migration_dir = Path(__file__).resolve().parents[2] / "supabase" / "migrations"
+    engine = create_async_engine(database_url, pool_size=5, max_overflow=2)
+    schema_created = False
+    owner = uuid.uuid4()
+    user = AuthenticatedUser(id=owner)
+    ws_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    gen_id = uuid.uuid4()
+
+    chunk_specs = [
+        (uuid.uuid4(), idx, idx + 1, f"Section {idx} key fact. " + "fact " * 2200, 2210)
+        for idx in range(3)
+    ]
+
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            schema_created = True
+            await _install_worker_integration_schema(connection, schema, migration_dir)
+            await connection.execute(
+                text(f'INSERT INTO "{schema}".workspaces(id, user_id) VALUES (:wid, :uid)'),
+                {"wid": ws_id, "uid": owner},
+            )
+            await _insert_conversation(connection, schema, conv_id, owner, ws_id)
+            await connection.execute(
+                text(f'INSERT INTO "{schema}".documents(id, workspace_id, user_id, original_filename) VALUES (:id, :wid, :uid, :name)'),
+                {"id": doc_id, "wid": ws_id, "uid": owner, "name": "LargeNotes.pdf"},
+            )
+            for cid, cidx, page, content, tok in chunk_specs:
+                await connection.execute(
+                    text(f'''INSERT INTO "{schema}".document_chunks(
+                        id, document_id, workspace_id, user_id, content, page_number_start, page_number_end, token_count
+                    ) VALUES (:id, :did, :wid, :uid, :content, :page, :page, :tok)'''),
+                    {"id": cid, "did": doc_id, "wid": ws_id, "uid": owner, "content": content, "page": page, "tok": tok},
+                )
+
+        doc_obj = SimpleNamespace(id=doc_id, original_filename="LargeNotes.pdf")
+        chunk_objs = [
+            SimpleNamespace(
+                id=cid, document_id=doc_id, workspace_id=ws_id, user_id=owner,
+                chunk_index=cidx, page_number_start=page, page_number_end=page,
+                content=content, token_count=tok,
+            )
+            for cid, cidx, page, content, tok in chunk_specs
+        ]
+        query = "Summarize LargeNotes.pdf"
+        sum_fields = ctx.build_whole_document_summary_snapshot_fields(chunk_objs, doc_obj, query, MockLLMProvider())
+        assert len(sum_fields["prompt_plan"]) == 3  # 3 map calls + 1 final reduction = 4 LLM calls
+
+        raw_snapshot = {
+            "original_request": query,
+            "normalized_mode": "Detailed Guidance",
+            "workspace_id": str(ws_id),
+            "selected_document_ids": [],
+            "history": [],
+            "resolved_document_references": {"document_id": str(doc_id), "resolution": "filename"},
+            "generation_path": "whole_document_summary",
+            "system_instruction": sum_fields["system_instruction"],
+            "prompt_plan": sum_fields["prompt_plan"],
+            "evidence": sum_fields["evidence"],
+            "routing_decisions": {"route": "WHOLE_DOCUMENT_SUMMARY", "evidence_sufficient": True},
+            "citation_sources": sum_fields["citation_sources"],
+            "web_results": [],
+            "solver_output": None,
+            "whole_document_source_chunks": sum_fields["whole_document_source_chunks"],
+            "whole_document_summary_plan": sum_fields["whole_document_summary_plan"],
+        }
+        prepared = ctx.prepare_snapshot(raw_snapshot, provider=MockLLMProvider())
+        fp = ctx.request_fingerprint(
+            content=query, mode="Detailed Guidance", workspace_id=ws_id,
+            document_id=None, active_document_id=None,
+        )
+
+        # 1. Accept via real PostgreSQL create_chat_generation_with_snapshot RPC
+        async with _IsolatedAcceptanceSession(engine, schema, owner) as db:
+            accepted = await ctx.accept_generation_snapshot(
+                db, generation_id=gen_id, conversation_id=conv_id, current_user=user,
+                expected_conversation_version=0, fingerprint=fp, content=query,
+                normalized_mode="Detailed Guidance", workspace_id=ws_id,
+                document_id=None, active_document_id=None, prepared=prepared,
+                resolved_document_id=doc_id,
+            )
+            assert accepted["state"] == "queued"
+
+        # 2. Claim dispatch via real PostgreSQL claim_chat_generation_dispatch RPC
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            dispatch_token = await connection.scalar(
+                text(f'SELECT "{schema}".claim_chat_generation_dispatch(:gid, 30)'),
+                {"gid": gen_id},
+            )
+            assert dispatch_token is not None
+
+        # 3. Run real ChatGenerationWorker with 4 consecutive calls (3 map + 1 final reduction),
+        #    each emitting 2 TextDeltas => 8 checkpoints persisted via real PostgreSQL RPC.
+        observed_checkpoints: list[dict] = []
+        observed_statements: list[str] = []
+        observed_identities: list[tuple] = []
+
+        @asynccontextmanager
+        async def worker_session_factory():
+            session = _IsolatedWorkerSession(
+                engine, schema, observed_checkpoints, observed_statements, observed_identities,
+            )
+            async with session:
+                yield session
+
+        call_counter = {"n": 0}
+
+        class MultiCallSummaryProvider:
+            async def generate_events(self, prompt, system_instruction=None, max_output_tokens=512):
+                call_counter["n"] += 1
+                idx = call_counter["n"]
+                if idx <= 3:
+                    yield TextDelta(f"Map {idx} part A. ")
+                    yield TextDelta(f"Key point [Source {idx}].")
+                    yield GenerationTerminal(
+                        status=GenerationOutcome.COMPLETED, finish_reason="STOP", candidate_count=1,
+                        usage=GenerationUsage(input_tokens=400, output_tokens=20, total_tokens=420),
+                    )
+                else:
+                    yield TextDelta("Combined summary covering [Source 1], ")
+                    yield TextDelta("[Source 2], and [Source 3].")
+                    yield GenerationTerminal(
+                        status=GenerationOutcome.COMPLETED, finish_reason="STOP", candidate_count=1,
+                        usage=GenerationUsage(input_tokens=600, output_tokens=30, total_tokens=630),
+                    )
+
+        worker = ChatGenerationWorker(
+            session_factory=worker_session_factory,
+            provider_factory=lambda _cfg: MultiCallSummaryProvider(),
+            heartbeat_seconds=60.0,
+        )
+        message_id = await worker.run(gen_id, dispatch_token)
+
+        # 4. Verify monotonic checkpoint persistence across all 4 LLM calls
+        assert message_id is not None
+        assert call_counter["n"] == 4
+        assert [cp["checkpoint_seq"] for cp in observed_checkpoints] == [1, 2, 3, 4, 5, 6, 7, 8]
+
+        # 5. Verify final database state (completed, no false lease-loss/interrupted, valid citations & metadata)
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            run = (await connection.execute(text(
+                f'SELECT state, termination_reason, assistant_message_id '
+                f'FROM "{schema}".chat_generation_runs WHERE generation_id = :gid'
+            ), {"gid": gen_id})).mappings().one()
+            assert run["state"] == "completed"
+            assert run["termination_reason"] == "generation_complete"
+            assert str(run["assistant_message_id"]) == message_id
+
+            msg = (await connection.execute(text(
+                f'SELECT content, citations, generation_status, generation_metadata '
+                f'FROM "{schema}".messages WHERE id = :mid'
+            ), {"mid": run["assistant_message_id"]})).mappings().one()
+            assert msg["generation_status"] == "completed"
+            assert "[Doc: LargeNotes.pdf, p. 1]" in msg["content"]
+            assert "[Doc: LargeNotes.pdf, p. 2]" in msg["content"]
+            assert "[Doc: LargeNotes.pdf, p. 3]" in msg["content"]
+            assert len(msg["citations"]) == 3
+            assert msg["generation_metadata"]["calls"] == 4
+            assert msg["generation_metadata"]["summary"]["chunks_processed"] == 3
+            assert msg["generation_metadata"]["summary"]["generation_complete"] is True
+            assert msg["generation_metadata"]["summary"]["summary_returned"] is True
+
+    finally:
+        await engine.dispose()
+        if schema_created:
+            cleanup_engine = create_async_engine(database_url)
+            try:
+                async with cleanup_engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                    assert await connection.scalar(text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=:schema)"
+                    ), {"schema": schema}) is False
+            finally:
+                await cleanup_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_direct_reply_atomic_rpc_serialization_and_rollback_postgres_integration():
+    """M-1 PostgreSQL RPC integration: conversation-row serialization, active-run fencing, and atomic rollback."""
+    from app.core.security import AuthenticatedUser
+    from app.schemas.message import MessageCreate
+    from app.services.conversation_service import (
+        ActiveGenerationConflictError,
+        ConversationService,
+    )
+
+    database_url = os.environ.get("RLS_TEST_DATABASE_URL", "").strip()
+    if not database_url:
+        pytest.skip("Set RLS_TEST_DATABASE_URL to run direct reply serialization integration")
+    _validate_rls_test_target(
+        database_url,
+        os.environ.get("RLS_TEST_DATABASE_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_PROJECT_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_DATABASE_ACKNOWLEDGE_DISPOSABLE", "").strip(),
+    )
+
+    schema = f"codex_chat_direct_{uuid.uuid4().hex}"
+    migration_dir = Path(__file__).resolve().parents[2] / "supabase" / "migrations"
+    engine = create_async_engine(database_url, pool_size=6, max_overflow=2)
+    schema_created = False
+    owner = uuid.uuid4()
+    other_user = uuid.uuid4()
+    user = AuthenticatedUser(id=owner)
+    other = AuthenticatedUser(id=other_user)
+    competing_tasks: set[asyncio.Task] = set()
+
+    def _snapshot_args(conv_id: uuid.UUID, expected_version: int, content: str):
+        snap = _generation_snapshot(content)
+        canonical_snap = json.dumps(snap, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        req = {
+            "content": content, "mode": "Detailed Guidance",
+            "workspace_id": None, "document_id": None, "active_document_id": None,
+        }
+        canonical_req = json.dumps(req, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return {
+            "gid": uuid.uuid4(),
+            "cid": conv_id,
+            "uid": owner,
+            "ver": expected_version,
+            "fp": hashlib.sha256(canonical_req.encode("utf-8")).hexdigest(),
+            "content": content,
+            "mode": "Detailed Guidance",
+            "snap": canonical_snap,
+            "chash": hashlib.sha256(canonical_snap.encode("utf-8")).hexdigest(),
+            "csnap": canonical_snap,
+            "creq": canonical_req,
+        }
+
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            schema_created = True
+            await _install_worker_integration_schema(connection, schema, migration_dir)
+
+        # 0. Security boundary: authenticated cannot execute RPC; service_role rejects non-owner.
+        c_auth = uuid.uuid4()
+        async with engine.begin() as connection:
+            await _insert_conversation(connection, schema, c_auth, owner)
+
+        async with engine.begin() as connection:
+            await _as_role(connection, "authenticated", owner)
+            with pytest.raises(DBAPIError) as auth_denied:
+                async with connection.begin_nested():
+                    await connection.execute(
+                        text(f'''SELECT * FROM "{schema}".create_direct_chat_reply_messages(
+                            :cid, :uid, 'Question', 'Clarification', '[]'::jsonb, 'completed', NULL
+                        )'''),
+                        {"cid": c_auth, "uid": owner},
+                    )
+            assert auth_denied.value.orig.sqlstate == "42501"
+
+        async with _IsolatedAcceptanceSession(engine, schema, other_user) as db:
+            denied = await ConversationService.create_direct_reply_message_pair(
+                service_db=db,
+                conversation_id=c_auth,
+                current_user=other,
+                user_data=MessageCreate(role="user", content="Unauthorized question"),
+                assistant_data=MessageCreate(role="assistant", content="Nope", citations=[]),
+                assistant_generation_status="completed",
+            )
+            assert denied is None
+
+        # 1. Direct reply acquires conversation FOR UPDATE first; concurrent generation acceptance blocks and serializes.
+        c_direct_first = uuid.uuid4()
+        async with engine.begin() as connection:
+            await _insert_conversation(connection, schema, c_direct_first, owner)
+
+        stale_args = _snapshot_args(c_direct_first, 0, "Competing snapshot request")
+        async with engine.connect() as conn_a:
+            tx_a = await conn_a.begin()
+            try:
+                await _as_role(conn_a, "service_role", owner)
+                direct_row = (await conn_a.execute(
+                    text(f'''SELECT user_message_id, assistant_message_id
+                             FROM "{schema}".create_direct_chat_reply_messages(
+                                 :cid, :uid, :ucontent, :acontent, '[]'::jsonb, 'completed', NULL
+                             )'''),
+                    {
+                        "cid": c_direct_first, "uid": owner,
+                        "ucontent": "Explain page 5",
+                        "acontent": "Which document do you mean?",
+                    },
+                )).mappings().one()
+
+                # Start competing snapshot acceptance on Connection B; prove it blocks on the conversation lock.
+                competing_accept = await _start_competing_rpc(
+                    engine,
+                    f"c237_accept_waits_{uuid.uuid4().hex[:8]}",
+                    f'''SELECT * FROM "{schema}".create_chat_generation_with_snapshot(
+                        :gid, :cid, :uid, :ver, :fp, :content, :mode,
+                        NULL, NULL, NULL, 2::smallint,
+                        CAST(:snap AS jsonb), :chash, :csnap, :creq
+                    )''',
+                    stale_args,
+                    role="service_role",
+                    user_id=owner,
+                    task_registry=competing_tasks,
+                )
+                assert not competing_accept.done()
+                await tx_a.commit()
+            except BaseException:
+                if tx_a.is_active:
+                    await tx_a.rollback()
+                raise
+
+        # Once Connection A commits, Connection B sees conversation_version=2 != 0 and raises 40001.
+        with pytest.raises(DBAPIError) as stale_exc:
+            await competing_accept
+        assert stale_exc.value.orig.sqlstate == "40001"
+
+        async with engine.begin() as connection:
+            ver = await connection.scalar(
+                text(f'SELECT conversation_version FROM "{schema}".conversations WHERE id = :cid'),
+                {"cid": c_direct_first},
+            )
+            assert ver == 2
+            msgs = (await connection.execute(
+                text(f'''SELECT id, role, content, generation_status, created_at
+                         FROM "{schema}".messages
+                        WHERE conversation_id = :cid
+                        ORDER BY created_at ASC'''),
+                {"cid": c_direct_first},
+            )).mappings().all()
+            assert len(msgs) == 2
+            assert msgs[0]["id"] == direct_row["user_message_id"]
+            assert msgs[0]["role"] == "user"
+            assert msgs[1]["id"] == direct_row["assistant_message_id"]
+            assert msgs[1]["role"] == "assistant"
+            assert msgs[1]["generation_status"] == "completed"
+            assert msgs[0]["created_at"] < msgs[1]["created_at"]
+            run_count = await connection.scalar(
+                text(f'SELECT count(*) FROM "{schema}".chat_generation_runs WHERE conversation_id = :cid'),
+                {"cid": c_direct_first},
+            )
+            assert run_count == 0
+
+        # A fresh snapshot prepared with the post-direct-reply version (2) succeeds cleanly.
+        fresh_args = _snapshot_args(c_direct_first, 2, "Follow-up after clarification")
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role", owner)
+            accepted = (await connection.execute(
+                text(f'''SELECT * FROM "{schema}".create_chat_generation_with_snapshot(
+                    :gid, :cid, :uid, :ver, :fp, :content, :mode,
+                    NULL, NULL, NULL, 2::smallint,
+                    CAST(:snap AS jsonb), :chash, :csnap, :creq
+                )'''),
+                fresh_args,
+            )).mappings().one()
+            assert accepted["state"] == "queued"
+
+        # 2. Generation acceptance acquires conversation FOR UPDATE first; concurrent direct reply blocks then rejects PZ001.
+        c_accept_first = uuid.uuid4()
+        async with engine.begin() as connection:
+            await _insert_conversation(connection, schema, c_accept_first, owner)
+
+        accept_args = _snapshot_args(c_accept_first, 0, "Long async generation")
+        async with engine.connect() as conn_a:
+            tx_a = await conn_a.begin()
+            try:
+                await _as_role(conn_a, "service_role", owner)
+                await conn_a.execute(
+                    text(f'''SELECT * FROM "{schema}".create_chat_generation_with_snapshot(
+                        :gid, :cid, :uid, :ver, :fp, :content, :mode,
+                        NULL, NULL, NULL, 2::smallint,
+                        CAST(:snap AS jsonb), :chash, :csnap, :creq
+                    )'''),
+                    accept_args,
+                )
+
+                # Start competing direct reply on Connection B; prove it blocks on the conversation lock.
+                competing_direct = await _start_competing_rpc(
+                    engine,
+                    f"c237_direct_waits_{uuid.uuid4().hex[:8]}",
+                    f'''SELECT user_message_id, assistant_message_id
+                        FROM "{schema}".create_direct_chat_reply_messages(
+                            :cid, :uid, 'Direct while running', 'Clarification',
+                            '[]'::jsonb, 'completed', NULL
+                        )''',
+                    {"cid": c_accept_first, "uid": owner},
+                    role="service_role",
+                    user_id=owner,
+                    task_registry=competing_tasks,
+                )
+                assert not competing_direct.done()
+                await tx_a.commit()
+            except BaseException:
+                if tx_a.is_active:
+                    await tx_a.rollback()
+                raise
+
+        with pytest.raises(DBAPIError) as conflict_exc:
+            await competing_direct
+        _assert_active_generation_conflict(conflict_exc.value)
+
+        # Verify Python service also translates PZ001 into ActiveGenerationConflictError.
+        async with _IsolatedAcceptanceSession(engine, schema, owner) as db:
+            with pytest.raises(ActiveGenerationConflictError):
+                await ConversationService.create_direct_reply_message_pair(
+                    service_db=db,
+                    conversation_id=c_accept_first,
+                    current_user=user,
+                    user_data=MessageCreate(role="user", content="Another direct question"),
+                    assistant_data=MessageCreate(role="assistant", content="Clarification", citations=[]),
+                    assistant_generation_status="completed",
+                )
+
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            msg_count = await connection.scalar(
+                text(f'SELECT count(*) FROM "{schema}".messages WHERE conversation_id = :cid'),
+                {"cid": c_accept_first},
+            )
+            assert msg_count == 1  # Only the accepted generation's user message exists.
+
+        # 3. Failed assistant insertion atomically rolls back the user insertion and version bump.
+        c_rollback = uuid.uuid4()
+        async with engine.begin() as connection:
+            await _insert_conversation(connection, schema, c_rollback, owner)
+            await connection.exec_driver_sql(f'''CREATE FUNCTION "{schema}".reject_assistant_direct_insert()
+                RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                    IF NEW.role = 'assistant' THEN
+                        RAISE EXCEPTION 'forced assistant insert failure' USING ERRCODE = 'P0001';
+                    END IF;
+                    RETURN NEW;
+                END $$''')
+            await connection.exec_driver_sql(f'''CREATE TRIGGER reject_assistant_direct_insert_trg
+                BEFORE INSERT ON "{schema}".messages
+                FOR EACH ROW EXECUTE FUNCTION "{schema}".reject_assistant_direct_insert()''')
+
+        try:
+            async with _IsolatedAcceptanceSession(engine, schema, owner) as db:
+                with pytest.raises(DBAPIError) as forced_exc:
+                    await ConversationService.create_direct_reply_message_pair(
+                        service_db=db,
+                        conversation_id=c_rollback,
+                        current_user=user,
+                        user_data=MessageCreate(role="user", content="Will roll back"),
+                        assistant_data=MessageCreate(role="assistant", content="Fails on insert", citations=[]),
+                        assistant_generation_status="failed",
+                        assistant_generation_metadata={"error_type": "WebSearchError"},
+                    )
+                assert forced_exc.value.orig.sqlstate == "P0001"
+        finally:
+            async with engine.begin() as connection:
+                await connection.exec_driver_sql(
+                    f'DROP TRIGGER IF EXISTS reject_assistant_direct_insert_trg ON "{schema}".messages'
+                )
+                await connection.exec_driver_sql(
+                    f'DROP FUNCTION IF EXISTS "{schema}".reject_assistant_direct_insert()'
+                )
+
+        async with engine.begin() as connection:
+            rolled_back = (await connection.execute(
+                text(f'''SELECT
+                    (SELECT count(*) FROM "{schema}".messages WHERE conversation_id = :cid),
+                    (SELECT conversation_version FROM "{schema}".conversations WHERE id = :cid)'''),
+                {"cid": c_rollback},
+            )).one()
+            assert rolled_back == (0, 0)
+
+        # 4. Normal direct failure-path reply persists failed status + metadata via ConversationService.
+        async with _IsolatedAcceptanceSession(engine, schema, owner) as db:
+            pair = await ConversationService.create_direct_reply_message_pair(
+                service_db=db,
+                conversation_id=c_rollback,
+                current_user=user,
+                user_data=MessageCreate(role="user", content="Search latest news"),
+                assistant_data=MessageCreate(role="assistant", content="Web search failed.", citations=[]),
+                assistant_generation_status="failed",
+                assistant_generation_metadata={"error_type": "WebSearchError"},
+            )
+            assert pair is not None
+            u_msg, a_msg = pair
+            assert a_msg.generation_status == "failed"
+            assert a_msg.generation_metadata == {"error_type": "WebSearchError"}
+
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            stored = (await connection.execute(
+                text(f'''SELECT role, content, generation_status, generation_metadata
+                         FROM "{schema}".messages
+                        WHERE conversation_id = :cid
+                        ORDER BY created_at ASC'''),
+                {"cid": c_rollback},
+            )).mappings().all()
+            assert len(stored) == 2
+            assert stored[0]["role"] == "user"
+            assert stored[0]["generation_status"] is None
+            assert stored[1]["role"] == "assistant"
+            assert stored[1]["generation_status"] == "failed"
+            assert stored[1]["generation_metadata"] == {"error_type": "WebSearchError"}
+
+    finally:
+        for task in list(competing_tasks):
+            if not task.done():
+                task.cancel()
+        if competing_tasks:
+            await asyncio.gather(*competing_tasks, return_exceptions=True)
         await engine.dispose()
         if schema_created:
             cleanup_engine = create_async_engine(database_url)

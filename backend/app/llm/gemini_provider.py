@@ -31,6 +31,17 @@ from app.llm.exceptions import (
 
 logger = logging.getLogger(__name__)
 
+_POLICY_BLOCKED_REASONS = frozenset({
+    "SAFETY",
+    "RECITATION",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
+})
+
 
 def _retry_delay_seconds(err: Exception) -> float | None:
     """Read explicit retry guidance from Google error details or Retry-After."""
@@ -266,7 +277,7 @@ class GeminiProvider(BaseLLMProvider):
             return "completed"
         if reason_name == "MAX_TOKENS":
             return "incomplete"
-        if reason_name in {"SAFETY", "RECITATION"}:
+        if reason_name in _POLICY_BLOCKED_REASONS:
             return "blocked"
         return "unverified"
 
@@ -376,14 +387,24 @@ class GeminiProvider(BaseLLMProvider):
 
                     # The SDK's response.text concatenates eligible text parts
                     # from the first candidate and omits thought/non-text parts.
-                    text = response.text
+                    # Blocked responses can raise when accessing .text; retain
+                    # the authoritative blocked finish metadata instead of
+                    # downgrading the outcome to a generic failure.
+                    try:
+                        text = response.text
+                    except Exception:
+                        if prompt_block_reason is not None or finish_reason in _POLICY_BLOCKED_REASONS:
+                            logger.debug(
+                                "Gemini event chunk text unavailable for blocked response finish_reason=%s prompt_block_reason=%s",
+                                finish_reason,
+                                prompt_block_reason,
+                            )
+                            text = None
+                        else:
+                            raise
                     if text:
                         yield TextDelta(text=text)
 
-            policy_blocked_reasons = {
-                "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT",
-                "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION",
-            }
             if prompt_block_reason is not None:
                 outcome = GenerationOutcome.BLOCKED
                 # GenerationTerminal has no separate prompt-feedback field;
@@ -393,7 +414,7 @@ class GeminiProvider(BaseLLMProvider):
                 outcome = GenerationOutcome.COMPLETED
             elif finish_reason == "MAX_TOKENS":
                 outcome = GenerationOutcome.INCOMPLETE
-            elif finish_reason in policy_blocked_reasons:
+            elif finish_reason in _POLICY_BLOCKED_REASONS:
                 outcome = GenerationOutcome.BLOCKED
             else:
                 outcome = GenerationOutcome.UNVERIFIED
@@ -466,6 +487,7 @@ class GeminiProvider(BaseLLMProvider):
         text_parts: list[str] = []
         first_token_ms = None
         finish_reason = None
+        prompt_block_reason = None
         candidate_count = None
         input_tokens = output_tokens = thoughts_tokens = total_tokens = None
         model_version = response_id = None
@@ -478,14 +500,20 @@ class GeminiProvider(BaseLLMProvider):
                     config=config,
                 )
                 async for chunk in stream:
+                    prompt_feedback = getattr(chunk, "prompt_feedback", None)
+                    block_reason = self._normalize_reason(
+                        getattr(prompt_feedback, "block_reason", None)
+                    ) if prompt_feedback is not None else None
+                    if block_reason and block_reason != "BLOCKED_REASON_UNSPECIFIED":
+                        prompt_block_reason = block_reason
                     candidates = getattr(chunk, "candidates", None) or []
                     if candidates:
                         has_candidate = True
                         candidate_count = len(candidates)
                         candidate_reason = getattr(candidates[0], "finish_reason", None)
-                        if candidate_reason is not None:
-                            value = getattr(candidate_reason, "name", None) or str(candidate_reason).rsplit(".", 1)[-1]
-                            finish_reason = str(value).upper()
+                        normalized_finish = self._normalize_reason(candidate_reason)
+                        if normalized_finish and normalized_finish != "FINISH_REASON_UNSPECIFIED":
+                            finish_reason = normalized_finish
                     usage = getattr(chunk, "usage_metadata", None)
                     if usage is not None:
                         input_tokens = getattr(usage, "prompt_token_count", input_tokens)
@@ -505,7 +533,11 @@ class GeminiProvider(BaseLLMProvider):
                         if first_token_ms is None:
                             first_token_ms = (time.perf_counter() - started) * 1000
                         text_parts.append(text_chunk)
-            status = self._classify_finish(finish_reason, has_candidate)
+            if prompt_block_reason is not None:
+                status = "blocked"
+                finish_reason = prompt_block_reason
+            else:
+                status = self._classify_finish(finish_reason, has_candidate)
             return GenerationResult(
                 text="".join(text_parts), finish_reason=finish_reason,
                 candidate_count=candidate_count, input_tokens=input_tokens,

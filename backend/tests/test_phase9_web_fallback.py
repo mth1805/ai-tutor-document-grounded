@@ -36,17 +36,32 @@ from app.ml.loader import set_embedding_provider, set_reranker_provider
 from app.ml.mock_provider import MockEmbeddingProvider
 from app.ml.reranker_mock import MockRerankerProvider
 from app.llm import set_llm_provider, reset_llm_provider, MockLLMProvider, LLMProviderError
-from app.llm.base import GenerationResult
+from app.llm.base import (
+    GenerationOutcome,
+    GenerationResult,
+    GenerationTerminal,
+    GenerationUsage,
+    TextDelta,
+)
 from app.rag.citation_service import WebCitation
 from app.services.rag_service import web_fallback_system_instruction
 from app.web_search import set_web_search_provider, reset_web_search_provider
 from app.web_search.mock_provider import MockWebSearchProvider
 from app.web_search.exceptions import WebSearchAuthError, WebSearchTimeoutError, WebSearchRateLimitError
+from tests.c2_async_test_harness import install_c2_async_harness
 
 client = TestClient(app)
 
 USER_A_ID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 HEADERS_A = {"Authorization": f"Bearer test-token:{USER_A_ID}"}
+
+
+def _parse_sse(body: str) -> list[tuple[str, dict]]:
+    return [
+        (block.splitlines()[0][7:].strip(), json.loads(block.splitlines()[1][6:].strip()))
+        for block in body.strip().split("\n\n")
+        if block.startswith("event:")
+    ]
 
 
 def test_web_fallback_uses_latest_message_language():
@@ -61,11 +76,13 @@ def test_web_fallback_max_tokens_is_persisted_as_incomplete(monkeypatch):
     _, conversation_id = _create_workspace_and_conversation()
 
     class TruncatedProvider(MockLLMProvider):
-        async def generate_stream_with_metadata(self, prompt, system_instruction=None, **kwargs):
-            return GenerationResult(
-                text="Partial answer based on web evidence.", finish_reason="MAX_TOKENS",
-                candidate_count=1, input_tokens=30, output_tokens=12, total_tokens=42,
-                generation_status="incomplete",
+        async def generate_events(self, prompt, system_instruction=None, **kwargs):
+            yield TextDelta("Partial answer based on web evidence.")
+            yield GenerationTerminal(
+                status=GenerationOutcome.INCOMPLETE,
+                finish_reason="MAX_TOKENS",
+                candidate_count=1,
+                usage=GenerationUsage(input_tokens=30, output_tokens=12, total_tokens=42),
             )
 
     set_llm_provider(TruncatedProvider())
@@ -74,17 +91,17 @@ def test_web_fallback_max_tokens_is_persisted_as_incomplete(monkeypatch):
         json={"content": "Explain an online topic"},
     )
     assert response.status_code == 200
-    events = [
-        (block.splitlines()[0][7:], json.loads(block.splitlines()[1][6:]))
-        for block in response.text.strip().split("\n\n") if block.startswith("event:")
-    ]
-    done = next(data for name, data in events if name == "done")
-    assert done["generation_status"] == "incomplete"
-    assert done["generation_metadata"]["finish_reason"] == "MAX_TOKENS"
-    assert done["used_web_fallback"] is True
+    events = _parse_sse(response.text)
+    assert events[-1][0] == "incomplete"
+    terminal = events[-1][1]
+    assert terminal["generation_status"] == "incomplete"
+    assert terminal["generation_metadata"]["finish_reason"] == "MAX_TOKENS"
+    assert terminal["used_web_fallback"] is True
+    assert "Partial answer based on web evidence." in terminal["content"]
     messages = client.get(f"/api/v1/conversations/{conversation_id}/messages", headers=HEADERS_A).json()
     assert messages[-1]["generation_status"] == "incomplete"
     assert messages[-1]["generation_metadata"]["total_token_count"] == 42
+    assert "Partial answer based on web evidence." in messages[-1]["content"]
 
 
 # ---------------------------------------------------------------------------
@@ -92,8 +109,9 @@ def test_web_fallback_max_tokens_is_persisted_as_incomplete(monkeypatch):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
-def setup_clean_state():
-    """Reset in-memory state and provider singletons for every test."""
+def setup_clean_state(monkeypatch):
+    """Reset in-memory state, C2 async harness, and provider singletons for every test."""
+    install_c2_async_harness(monkeypatch)
     set_embedding_provider(MockEmbeddingProvider())
     set_reranker_provider(MockRerankerProvider())
     set_llm_provider(MockLLMProvider(
@@ -261,21 +279,13 @@ def test_web_stream_hides_split_internal_heading_and_matches_done_content(monkey
         json={"content": "Explain an obscure topic not in my documents."},
     )
     assert response.status_code == 200
-    events = []
-    for block in response.text.strip().split("\n\n"):
-        event_name = next((line[7:] for line in block.splitlines() if line.startswith("event: ")), None)
-        data_line = next((line[6:] for line in block.splitlines() if line.startswith("data: ")), None)
-        if event_name and data_line:
-            events.append((event_name, json.loads(data_line)))
-    tokens = [data["token"] for name, data in events if name == "token"]
-    done = next(data for name, data in events if name == "done")
+    events = _parse_sse(response.text)
+    completed = next(data for name, data in events if name == "completed")
 
-    assert done["used_web_fallback"] is True
-    assert len(tokens) >= 2
-    assert "PEDAGOGICAL MODE" not in "".join(tokens)
-    assert "".join(tokens) == done["content"]
-    assert done["content"] == "I couldn't produce a safe response to that request. Please try again."
-    assert done["web_sources"][0]["url"] == "https://example.com/reference"
+    assert completed["used_web_fallback"] is True
+    assert "PEDAGOGICAL MODE" not in response.text
+    assert completed["content"] == "I couldn't produce a safe response to that request. Please try again."
+    assert completed["web_sources"][0]["url"] == "https://example.com/reference"
 
 
 # ---------------------------------------------------------------------------
@@ -313,15 +323,10 @@ def test_tavily_result_parsing_preserved_in_web_citations(monkeypatch):
         json={"content": "What is a black hole?"},
     )
     assert res.status_code == 200
-    body = res.text
-    assert "event: done" in body
+    events = _parse_sse(res.text)
+    completed_data = next(data for name, data in events if name == "completed")
 
-    done_idx = body.find("event: done")
-    data_idx = body.find("data: ", done_idx)
-    data_end = body.find("\n\n", data_idx)
-    done_data = json.loads(body[data_idx + 6:data_end])
-
-    web_src = done_data.get("web_sources", [])
+    web_src = completed_data.get("web_sources", [])
     assert len(web_src) == 2
 
     # Validate first source
@@ -373,11 +378,11 @@ def test_gemini_receives_bounded_web_context(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Test 5: Web citations persisted correctly in done payload
+# Test 5: Web citations persisted correctly in terminal payload
 # ---------------------------------------------------------------------------
 
 def test_web_citations_persisted_correctly(monkeypatch):
-    """After Tavily-grounded response, done payload must carry correct web_sources structure."""
+    """After Tavily-grounded response, terminal payload must carry correct web_sources structure."""
     monkeypatch.setattr(settings, "WEB_SEARCH_FALLBACK_ENABLED", True)
 
     ws_id, conv_id = _create_workspace_and_conversation()
@@ -395,19 +400,15 @@ def test_web_citations_persisted_correctly(monkeypatch):
         json={"content": "Question requiring web"},
     )
     assert res.status_code == 200
-    body = res.text
-    done_idx = body.find("event: done")
-    data_idx = body.find("data: ", done_idx)
-    data_end = body.find("\n\n", data_idx)
-    done_data = json.loads(body[data_idx + 6:data_end])
+    events = _parse_sse(res.text)
+    completed_data = next(data for name, data in events if name == "completed")
 
-    assert done_data["used_web_fallback"] is True
-    assert done_data["has_sufficient_evidence"] is False
-    assert "citations" in done_data       # doc citations key present (empty)
-    assert done_data["citations"] == []
-    assert len(done_data["web_sources"]) == 1
+    assert completed_data["used_web_fallback"] is True
+    assert "citations" in completed_data       # doc citations key present (empty)
+    assert completed_data["citations"] == []
+    assert len(completed_data["web_sources"]) == 1
 
-    ws = done_data["web_sources"][0]
+    ws = completed_data["web_sources"][0]
     assert ws["source_type"] == "web"
     assert ws["url"] == "https://pw.com"
     assert ws["title"] == "PW Source"
@@ -442,13 +443,10 @@ def test_duplicate_web_urls_deduplicated(monkeypatch):
         json={"content": "Broad question"},
     )
     assert res.status_code == 200
-    body = res.text
-    done_idx = body.find("event: done")
-    data_idx = body.find("data: ", done_idx)
-    data_end = body.find("\n\n", data_idx)
-    done_data = json.loads(body[data_idx + 6:data_end])
+    events = _parse_sse(res.text)
+    completed_data = next(data for name, data in events if name == "completed")
 
-    web_src = done_data.get("web_sources", [])
+    web_src = completed_data.get("web_sources", [])
     urls = [s["url"] for s in web_src]
     # Duplicate URL appears only once
     assert urls.count("https://dup.com/page") == 1
@@ -488,11 +486,11 @@ def test_no_raw_source_tokens_in_web_fallback_response(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Test 8: web-search SSE status event emitted when Tavily path is entered
+# Test 8: Tavily fallback path completes through C2 lifecycle SSE
 # ---------------------------------------------------------------------------
 
 def test_web_search_sse_status_emitted_on_tavily_path(monkeypatch):
-    """The SSE stream must emit status=web_search because the backend actually entered Tavily."""
+    """C2 async SSE completes with used_web_fallback=True after invoking Tavily once."""
     monkeypatch.setattr(settings, "WEB_SEARCH_FALLBACK_ENABLED", True)
 
     ws_id, conv_id = _create_workspace_and_conversation()
@@ -512,33 +510,21 @@ def test_web_search_sse_status_emitted_on_tavily_path(monkeypatch):
         json={"content": "Obscure question not in any doc"},
     )
     assert res.status_code == 200
-    body = res.text
-
-    # Must contain status=web_search (emitted because Tavily was actually entered)
-    assert "event: status" in body
-    assert "web_search" in body
+    events = _parse_sse(res.text)
+    assert events[0][0] == "accepted"
+    assert events[-1][0] == "completed"
     assert mock_web.call_count == 1       # confirms the real Tavily path was taken
-
-    # Token events
-    assert "event: token" in body
-
-    # Done event with correct flags
-    assert "event: done" in body
-    done_idx = body.find("event: done")
-    data_idx = body.find("data: ", done_idx)
-    data_end = body.find("\n\n", data_idx)
-    done_data = json.loads(body[data_idx + 6:data_end])
-
-    assert done_data["used_web_fallback"] is True
-    assert done_data["has_sufficient_evidence"] is False
+    completed_data = events[-1][1]
+    assert completed_data["used_web_fallback"] is True
+    assert completed_data["content"] == "Web answer."
 
 
 # ---------------------------------------------------------------------------
-# Test 9: Tavily failure produces SSE error event
+# Test 9: Tavily failure produces SSE failed event and failed persisted status
 # ---------------------------------------------------------------------------
 
 def test_tavily_failure_yields_sse_error(monkeypatch):
-    """When Tavily raises WebSearchError, an SSE error event must be emitted."""
+    """When Tavily raises WebSearchError, C2 emits event: failed and persists failed status."""
     monkeypatch.setattr(settings, "WEB_SEARCH_FALLBACK_ENABLED", True)
 
     ws_id, conv_id = _create_workspace_and_conversation()
@@ -555,17 +541,20 @@ def test_tavily_failure_yields_sse_error(monkeypatch):
         json={"content": "Some question that needs web"},
     )
     assert res.status_code == 200
-    body = res.text
-    assert "event: error" in body
-    assert "Tavily API key is invalid" in body
+    events = _parse_sse(res.text)
+    assert events[-1][0] == "failed"
+    assert events[-1][1]["generation_status"] == "failed"
+    assert "Tavily API key is invalid" in events[-1][1]["error"]
+    messages = client.get(f"/api/v1/conversations/{conv_id}/messages", headers=HEADERS_A).json()
+    assert messages[-1]["generation_status"] == "failed"
 
 
 # ---------------------------------------------------------------------------
-# Test 10: Empty Tavily results produce graceful error event
+# Test 10: Empty Tavily results produce graceful failed event
 # ---------------------------------------------------------------------------
 
 def test_empty_tavily_results_produce_graceful_error(monkeypatch):
-    """When Tavily returns zero results, an SSE error (not exception) must be emitted."""
+    """When Tavily returns zero results, C2 emits event: failed (not completed) and skips LLM."""
     monkeypatch.setattr(settings, "WEB_SEARCH_FALLBACK_ENABLED", True)
 
     ws_id, conv_id = _create_workspace_and_conversation()
@@ -583,11 +572,13 @@ def test_empty_tavily_results_produce_graceful_error(monkeypatch):
         json={"content": "Absolutely obscure query with no web results"},
     )
     assert res.status_code == 200
-    body = res.text
-    # Must emit an error event — not generate an uncited Gemini answer
-    assert "event: error" in body
-    # LLM generate_stream must NOT be called (no content to ground it on)
+    events = _parse_sse(res.text)
+    assert events[-1][0] == "failed"
+    assert events[-1][1]["generation_status"] == "failed"
+    # LLM must NOT be called (no content to ground it on)
     assert mock_llm.call_count == 0
+    messages = client.get(f"/api/v1/conversations/{conv_id}/messages", headers=HEADERS_A).json()
+    assert messages[-1]["generation_status"] == "failed"
 
 
 # ---------------------------------------------------------------------------
@@ -719,13 +710,10 @@ def test_web_sources_capped_at_max_sources(monkeypatch):
         json={"content": "broad topic question"},
     )
     assert res.status_code == 200
-    body = res.text
-    done_idx = body.find("event: done")
-    data_idx = body.find("data: ", done_idx)
-    data_end = body.find("\n\n", data_idx)
-    done_data = json.loads(body[data_idx + 6:data_end])
+    events = _parse_sse(res.text)
+    completed_data = next(data for name, data in events if name == "completed")
 
-    assert len(done_data.get("web_sources", [])) == 2
+    assert len(completed_data.get("web_sources", [])) == 2
 
 
 def test_web_fallback_response_persisted_as_assistant_message(monkeypatch):
