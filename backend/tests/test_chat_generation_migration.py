@@ -2583,3 +2583,261 @@ async def test_get_due_queued_chat_generations_rpc_isolation():
                     ), {"schema": schema}) is False
             finally:
                 await cleanup_engine.dispose()
+
+
+class _IsolatedQueueSession:
+    """Run queue and stale recovery operations against a temporary test schema."""
+
+    def __init__(self, engine, schema: str):
+        self.engine = engine
+        self.schema = schema
+        self.connection = None
+        self.transaction = None
+
+    async def __aenter__(self):
+        self.connection = await self.engine.connect()
+        self.transaction = await self.connection.begin()
+        await _as_role(self.connection, "service_role")
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        try:
+            if self.transaction is not None and self.transaction.is_active:
+                await self.transaction.rollback()
+        finally:
+            await self.connection.close()
+
+    async def execute(self, statement, params=None):
+        sql = str(statement).replace("public.", f'"{self.schema}".')
+        return await self.connection.execute(text(sql), params or {})
+
+    async def commit(self):
+        await self.transaction.commit()
+
+
+@pytest.mark.asyncio
+async def test_recover_stale_running_workers_postgres_integration():
+    """Verify recover_stale_running_workers against a real disposable PostgreSQL database."""
+    from contextlib import asynccontextmanager
+    from app.workers.chat_generation_queue import recover_stale_running_workers
+
+    database_url = os.environ.get("RLS_TEST_DATABASE_URL", "").strip()
+    if not database_url:
+        pytest.skip("Set RLS_TEST_DATABASE_URL to run stale worker recovery integration")
+    _validate_rls_test_target(
+        database_url,
+        os.environ.get("RLS_TEST_DATABASE_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_PROJECT_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_DATABASE_ACKNOWLEDGE_DISPOSABLE", "").strip(),
+    )
+
+    schema = f"codex_chat_stale_{uuid.uuid4().hex}"
+    migration_dir = Path(__file__).resolve().parents[2] / "supabase" / "migrations"
+    engine = create_async_engine(database_url, pool_size=5, max_overflow=2)
+    schema_created = False
+    owner = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    user_msg_id = uuid.uuid4()
+    gen_id = uuid.uuid4()
+    worker_token = uuid.uuid4()
+    worker_epoch = 1
+
+    @asynccontextmanager
+    async def session_factory():
+        session = _IsolatedQueueSession(engine, schema)
+        async with session:
+            yield session
+
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            schema_created = True
+            await _install_worker_integration_schema(connection, schema, migration_dir)
+            await connection.execute(text(f'INSERT INTO "{schema}".conversations(id, user_id) VALUES (:cid, :uid)'),
+                {"cid": conv_id, "uid": owner})
+            await connection.execute(text(f'INSERT INTO "{schema}".messages(id, conversation_id, role, content) VALUES (:mid, :cid, \'user\', \'Question?\')'),
+                {"mid": user_msg_id, "cid": conv_id})
+            await connection.execute(text(f'''INSERT INTO "{schema}".chat_generation_runs(
+                generation_id, conversation_id, user_id, user_message_id, request_fingerprint, chat_mode,
+                state, worker_token, worker_epoch, worker_heartbeat_at, worker_lease_expires_at,
+                next_dispatch_at) VALUES (
+                :gid, :cid, :uid, :mid, :fp, 'detailed',
+                'running', :wtoken, :wepoch, clock_timestamp() - interval '30 seconds',
+                clock_timestamp() - interval '10 seconds', clock_timestamp())'''),
+                {"gid": gen_id, "cid": conv_id, "uid": owner, "mid": user_msg_id,
+                 "fp": uuid.uuid4().hex * 2, "wtoken": worker_token, "wepoch": worker_epoch})
+            await connection.execute(text(f'''INSERT INTO "{schema}".chat_generation_private_checkpoints(
+                generation_id, checkpoint_delta, checkpoint_seq, partial_content, safe_partial_content, worker_epoch)
+                VALUES (:gid, 'delta', 1, 'Partial stream', 'Safe partial content before crash', :wepoch)'''),
+                {"gid": gen_id, "wepoch": worker_epoch})
+
+        # 1. Recover stale running worker
+        recovered = await recover_stale_running_workers(session_factory=session_factory)
+        assert recovered == 1
+
+        # 2. Verify generation transitioned to interrupted, worker_token cleared, epoch incremented
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            run = (await connection.execute(text(
+                f'SELECT state, worker_token, worker_epoch, termination_reason, assistant_message_id '
+                f'FROM "{schema}".chat_generation_runs WHERE generation_id = :gid'
+            ), {"gid": gen_id})).mappings().one()
+
+            assert run["state"] == "interrupted"
+            assert run["worker_token"] is None
+            assert run["worker_epoch"] == worker_epoch + 1
+            assert run["termination_reason"] == "worker_lost"
+            assert run["assistant_message_id"] is not None
+
+            # 3. Verify assistant message was created with safe partial content and interrupted status
+            asst_msg = (await connection.execute(text(
+                f'SELECT role, content, generation_status FROM "{schema}".messages WHERE id = :mid'
+            ), {"mid": run["assistant_message_id"]})).mappings().one()
+
+            assert asst_msg["role"] == "assistant"
+            assert asst_msg["generation_status"] == "interrupted"
+            assert asst_msg["content"] == "Safe partial content before crash"
+
+        # 4. Verify old worker's heartbeat, checkpoint, and finalize calls are rejected by real RPCs
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            hb = await connection.scalar(text(
+                f'SELECT "{schema}".heartbeat_chat_generation(:gid, :token, :epoch, 20)'
+            ), {"gid": gen_id, "token": worker_token, "epoch": worker_epoch})
+            assert hb is False
+
+            cp = await connection.scalar(text(
+                f'SELECT "{schema}".checkpoint_chat_generation(:gid, :token, :epoch, 2, \'delta\', \'partial\', \'safe\')'
+            ), {"gid": gen_id, "token": worker_token, "epoch": worker_epoch})
+            assert cp is False
+
+            fin = await connection.scalar(text(
+                f'SELECT "{schema}".finalize_chat_generation_worker(:gid, :token, :epoch, \'completed\', \'stop\', \'late\', \'[]\'::jsonb, NULL)'
+            ), {"gid": gen_id, "token": worker_token, "epoch": worker_epoch})
+            assert fin is None
+
+        # 5. Verify a second recovery attempt is idempotent
+        recovered_again = await recover_stale_running_workers(session_factory=session_factory)
+        assert recovered_again == 0
+
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            msg_count = await connection.scalar(text(
+                f'SELECT count(*) FROM "{schema}".messages WHERE conversation_id = :cid AND role = \'assistant\''
+            ), {"cid": conv_id})
+            assert msg_count == 1
+
+    finally:
+        await engine.dispose()
+        if schema_created:
+            cleanup_engine = create_async_engine(database_url)
+            try:
+                async with cleanup_engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                    assert await connection.scalar(text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=:schema)"
+                    ), {"schema": schema}) is False
+            finally:
+                await cleanup_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recover_stale_running_workers_lease_renewal_postgres_integration():
+    """Verify that if a worker renews its lease between candidate discovery and RPC execution, recovery aborts safely."""
+    from contextlib import asynccontextmanager
+    from app.workers.chat_generation_queue import fetch_stale_worker_candidates
+
+    database_url = os.environ.get("RLS_TEST_DATABASE_URL", "").strip()
+    if not database_url:
+        pytest.skip("Set RLS_TEST_DATABASE_URL to run stale worker recovery integration")
+    _validate_rls_test_target(
+        database_url,
+        os.environ.get("RLS_TEST_DATABASE_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_PROJECT_CONFIRMATION", "").strip(),
+        os.environ.get("RLS_TEST_DATABASE_ACKNOWLEDGE_DISPOSABLE", "").strip(),
+    )
+
+    schema = f"codex_chat_stale_renew_{uuid.uuid4().hex}"
+    migration_dir = Path(__file__).resolve().parents[2] / "supabase" / "migrations"
+    engine = create_async_engine(database_url, pool_size=5, max_overflow=2)
+    schema_created = False
+    owner = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    user_msg_id = uuid.uuid4()
+    gen_id = uuid.uuid4()
+    worker_token = uuid.uuid4()
+    worker_epoch = 1
+
+    @asynccontextmanager
+    async def session_factory():
+        session = _IsolatedQueueSession(engine, schema)
+        async with session:
+            yield session
+
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            schema_created = True
+            await _install_worker_integration_schema(connection, schema, migration_dir)
+            await connection.execute(text(f'INSERT INTO "{schema}".conversations(id, user_id) VALUES (:cid, :uid)'),
+                {"cid": conv_id, "uid": owner})
+            await connection.execute(text(f'INSERT INTO "{schema}".messages(id, conversation_id, role, content) VALUES (:mid, :cid, \'user\', \'hello\')'),
+                {"mid": user_msg_id, "cid": conv_id})
+            await connection.execute(text(f'''INSERT INTO "{schema}".chat_generation_runs(
+                generation_id, conversation_id, user_id, user_message_id, request_fingerprint, chat_mode,
+                state, worker_token, worker_epoch, worker_heartbeat_at, worker_lease_expires_at,
+                next_dispatch_at) VALUES (
+                :gid, :cid, :uid, :mid, :fp, 'detailed',
+                'running', :wtoken, :wepoch, clock_timestamp() - interval '30 seconds',
+                clock_timestamp() - interval '10 seconds', clock_timestamp())'''),
+                {"gid": gen_id, "cid": conv_id, "uid": owner, "mid": user_msg_id,
+                 "fp": uuid.uuid4().hex * 2, "wtoken": worker_token, "wepoch": worker_epoch})
+
+        # 1. Discover as candidate while lease is expired
+        candidates = await fetch_stale_worker_candidates(session_factory=session_factory)
+        assert len(candidates) == 1
+        assert candidates[0][0] == gen_id
+
+        # 2. Worker heartbeat / renews lease before recovery RPC runs
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            await connection.execute(text(
+                f'UPDATE "{schema}".chat_generation_runs '
+                f'SET worker_lease_expires_at = clock_timestamp() + interval \'60 seconds\', '
+                f'    worker_heartbeat_at = clock_timestamp() '
+                f'WHERE generation_id = :gid'
+            ), {"gid": gen_id})
+
+        # 3. Invoke recovery RPC with the candidate tuple discovered before renewal
+        async with session_factory() as db:
+            result = await db.execute(text(
+                f'SELECT "{schema}".recover_stale_chat_generation(:gid, :token, :epoch) AS message_id'
+            ), {"gid": str(gen_id), "token": str(worker_token), "epoch": worker_epoch})
+            row = result.mappings().fetchone()
+            await db.commit()
+
+        # Recovery returns NULL because lease is active again
+        assert row["message_id"] is None
+
+        # 4. Verify run remains running with active worker token
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            run = (await connection.execute(text(
+                f'SELECT state, worker_token, worker_epoch FROM "{schema}".chat_generation_runs WHERE generation_id = :gid'
+            ), {"gid": gen_id})).mappings().one()
+            assert run["state"] == "running"
+            assert run["worker_token"] == worker_token
+            assert run["worker_epoch"] == worker_epoch
+
+    finally:
+        await engine.dispose()
+        if schema_created:
+            cleanup_engine = create_async_engine(database_url)
+            try:
+                async with cleanup_engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                    assert await connection.scalar(text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname=:schema)"
+                    ), {"schema": schema}) is False
+            finally:
+                await cleanup_engine.dispose()

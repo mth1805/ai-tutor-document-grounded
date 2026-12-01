@@ -1,6 +1,6 @@
 """Durable queue poller and recovery worker for chat generations (C2.5).
 
-This module coordinates claiming and dispatching due queued chat generations.
+This module coordinates claiming, dispatching, and stale-lease recovery for chat generations.
 
 Design constraints
 ------------------
@@ -8,6 +8,7 @@ Design constraints
 - No direct SQL UPDATE/INSERT on chat_generation_runs; all state transitions
   flow through authoritative database RPCs:
   * `requeue_expired_chat_generation_dispatches` for expired dispatch lease recovery
+  * `recover_stale_chat_generation` for expired worker lease recovery
   * `get_due_queued_chat_generations` for query of eligible queued runs
   * `dispatch_generation` (which invokes `claim_chat_generation_dispatch`)
 - Concurrency and batch size are strictly bounded to prevent resource exhaustion.
@@ -33,6 +34,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_BATCH_LIMIT = 10
 DEFAULT_CONCURRENCY = 5
 MAX_BATCH_LIMIT = 50
+DEFAULT_STALE_WORKER_LIMIT = 50
+MAX_STALE_WORKER_LIMIT = 100
 
 
 async def fetch_due_generation_ids(
@@ -78,6 +81,89 @@ async def requeue_expired_dispatches(
     return count
 
 
+async def fetch_stale_worker_candidates(
+    limit: int = DEFAULT_STALE_WORKER_LIMIT,
+    *,
+    session_factory: Callable[..., Any] = service_role_session,
+) -> list[tuple[uuid.UUID, uuid.UUID, int]]:
+    """Query generations in running/cancel_requested state whose worker lease has expired."""
+    bounded_limit = max(1, min(limit, MAX_STALE_WORKER_LIMIT))
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "SELECT generation_id, worker_token, worker_epoch "
+                "  FROM public.chat_generation_runs "
+                " WHERE state IN ('running', 'cancel_requested') "
+                "   AND worker_token IS NOT NULL "
+                "   AND worker_lease_expires_at IS NOT NULL "
+                "   AND worker_lease_expires_at <= clock_timestamp() "
+                " ORDER BY worker_lease_expires_at ASC "
+                " LIMIT :limit"
+            ),
+            {"limit": bounded_limit},
+        )
+        rows = result.mappings().fetchall()
+    candidates: list[tuple[uuid.UUID, uuid.UUID, int]] = []
+    for row in rows:
+        try:
+            candidates.append((
+                uuid.UUID(str(row["generation_id"])),
+                uuid.UUID(str(row["worker_token"])),
+                int(row["worker_epoch"]),
+            ))
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning(
+                "chat_generation_stale_candidate_invalid category=%s",
+                type(exc).__name__,
+            )
+    return candidates
+
+
+async def recover_stale_running_workers(
+    limit: int = DEFAULT_STALE_WORKER_LIMIT,
+    *,
+    session_factory: Callable[..., Any] = service_role_session,
+) -> int:
+    """Recover generations whose worker crashed or abandoned execution and lease expired."""
+    candidates = await fetch_stale_worker_candidates(limit=limit, session_factory=session_factory)
+    if not candidates:
+        return 0
+
+    recovered_count = 0
+    for gen_id, token, epoch in candidates:
+        try:
+            async with session_factory() as db:
+                result = await db.execute(
+                    text(
+                        "SELECT public.recover_stale_chat_generation("
+                        "    :generation_id, :worker_token, :worker_epoch"
+                        ") AS message_id"
+                    ),
+                    {
+                        "generation_id": str(gen_id),
+                        "worker_token": str(token),
+                        "worker_epoch": epoch,
+                    },
+                )
+                row = result.mappings().fetchone()
+                await db.commit()
+            if row and row["message_id"] is not None:
+                recovered_count += 1
+                logger.info(
+                    "chat_generation_stale_worker_recovered generation_id=%s message_id=%s",
+                    gen_id,
+                    row["message_id"],
+                )
+        except Exception as exc:
+            logger.warning(
+                "chat_generation_stale_worker_recovery_error generation_id=%s category=%s",
+                gen_id,
+                type(exc).__name__,
+            )
+
+    return recovered_count
+
+
 async def poll_and_dispatch(
     *,
     limit: int = DEFAULT_BATCH_LIMIT,
@@ -85,21 +171,24 @@ async def poll_and_dispatch(
     session_factory: Callable[..., Any] = service_role_session,
     dispatcher: Callable[[uuid.UUID], Any] = dispatch_generation,
 ) -> dict[str, int]:
-    """Poll for due queued generations and dispatch them with bounded concurrency.
+    """Poll for due queued generations, recover stale leases, and dispatch with bounded concurrency.
 
     Returns a summary dict with counts:
     - ``requeued_expired``: count of stale dispatch leases reclaimed
+    - ``recovered_stale``: count of expired running worker leases recovered
     - ``polled``: count of due generation IDs fetched
     - ``dispatched``: count of generations successfully claimed & spawned
     - ``skipped``: count of generations that were not claimed (already running/dispatched)
     - ``failed``: count of dispatch attempts that encountered unhandled exceptions
     """
     requeued = await requeue_expired_dispatches(session_factory=session_factory)
+    recovered_stale = await recover_stale_running_workers(session_factory=session_factory)
 
     due_ids = await fetch_due_generation_ids(limit=limit, session_factory=session_factory)
     if not due_ids:
         return {
             "requeued_expired": requeued,
+            "recovered_stale": recovered_stale,
             "polled": 0,
             "dispatched": 0,
             "skipped": 0,
@@ -138,16 +227,18 @@ async def poll_and_dispatch(
 
     summary = {
         "requeued_expired": requeued,
+        "recovered_stale": recovered_stale,
         "polled": len(due_ids),
         "dispatched": dispatched_count,
         "skipped": skipped_count,
         "failed": failed_count,
     }
     logger.info(
-        "chat_generation_poll_batch_finished polled=%d dispatched=%d skipped=%d failed=%d",
+        "chat_generation_poll_batch_finished polled=%d dispatched=%d skipped=%d failed=%d recovered_stale=%d",
         summary["polled"],
         summary["dispatched"],
         summary["skipped"],
         summary["failed"],
+        summary["recovered_stale"],
     )
     return summary
