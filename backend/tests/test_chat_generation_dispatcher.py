@@ -314,3 +314,103 @@ async def test_9_dispatch_failure_retry_exhaustion_and_stale_protection():
 
     stale_outcome = await dispatcher._fail_dispatch(gen_id, stale_token, "late failure")
     assert stale_outcome == "stale"
+
+
+@pytest.mark.asyncio
+async def test_10_modal_function_lookup_uses_deployed_app_and_records_call_id(monkeypatch):
+    """C2.40: Default spawner resolves modal.Function.from_name without importing deploy.modal_app."""
+    import sys
+    from types import SimpleNamespace
+
+    gen_id = uuid.uuid4()
+    dispatch_token = uuid.uuid4()
+    modal_call_id = "fc-modal-deployed-123"
+
+    fake_spawn = MagicMock(return_value=_FakeModalCall(modal_call_id))
+    fake_from_name = MagicMock(return_value=SimpleNamespace(spawn=fake_spawn))
+    fake_modal = SimpleNamespace(Function=SimpleNamespace(from_name=fake_from_name))
+
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    # Block deploy.modal_app to prove runtime dispatch never imports the deploy entrypoint.
+    monkeypatch.setitem(sys.modules, "deploy", None)
+    monkeypatch.setitem(sys.modules, "deploy.modal_app", None)
+
+    session_factory, session = _make_mock_session([
+        {"dispatch_token": dispatch_token},
+        {"recorded": True},
+    ])
+
+    dispatcher = ChatGenerationDispatcher(session_factory=session_factory)
+    success = await dispatcher.dispatch(gen_id)
+
+    assert success is True
+    fake_from_name.assert_called_once_with("ai-tutor-api", "process_chat_generation")
+    fake_spawn.assert_called_once_with(str(gen_id), str(dispatch_token))
+    assert session.execute.call_count == 2
+    record_call = session.execute.call_args_list[1]
+    assert "record_chat_generation_modal_call" in str(record_call[0][0])
+    assert record_call[0][1]["modal_call_id"] == modal_call_id
+
+
+@pytest.mark.asyncio
+async def test_11_modal_function_lookup_failure_invokes_fail_dispatch(monkeypatch):
+    """C2.40: Failure during modal.Function.from_name lookup invokes fail_chat_generation_dispatch."""
+    import sys
+    from types import SimpleNamespace
+
+    gen_id = uuid.uuid4()
+    dispatch_token = uuid.uuid4()
+
+    fake_from_name = MagicMock(side_effect=RuntimeError("Modal app ai-tutor-api not found"))
+    fake_modal = SimpleNamespace(Function=SimpleNamespace(from_name=fake_from_name))
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    session_factory, session = _make_mock_session([
+        {"dispatch_token": dispatch_token},
+        {"outcome": "queued"},
+    ])
+
+    dispatcher = ChatGenerationDispatcher(session_factory=session_factory)
+    success = await dispatcher.dispatch(gen_id)
+
+    assert success is False
+    fake_from_name.assert_called_once_with("ai-tutor-api", "process_chat_generation")
+    assert session.execute.call_count == 2
+    fail_call = session.execute.call_args_list[1]
+    assert "fail_chat_generation_dispatch" in str(fail_call[0][0])
+    assert fail_call[0][1]["generation_id"] == str(gen_id)
+    assert fail_call[0][1]["dispatch_token"] == str(dispatch_token)
+    assert "not found" in fail_call[0][1]["error"]
+
+
+@pytest.mark.asyncio
+async def test_12_modal_lookup_spawn_failure_invokes_fail_dispatch(monkeypatch):
+    """C2.40: Failure during modal.Function.from_name(...).spawn() invokes fail_chat_generation_dispatch."""
+    import sys
+    from types import SimpleNamespace
+
+    gen_id = uuid.uuid4()
+    dispatch_token = uuid.uuid4()
+
+    fake_spawn = MagicMock(side_effect=RuntimeError("Modal remote hydration failed"))
+    fake_from_name = MagicMock(return_value=SimpleNamespace(spawn=fake_spawn))
+    fake_modal = SimpleNamespace(Function=SimpleNamespace(from_name=fake_from_name))
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    session_factory, session = _make_mock_session([
+        {"dispatch_token": dispatch_token},
+        {"outcome": "queued"},
+    ])
+
+    dispatcher = ChatGenerationDispatcher(session_factory=session_factory)
+    success = await dispatcher.dispatch(gen_id)
+
+    assert success is False
+    fake_from_name.assert_called_once_with("ai-tutor-api", "process_chat_generation")
+    fake_spawn.assert_called_once_with(str(gen_id), str(dispatch_token))
+    assert session.execute.call_count == 2
+    fail_call = session.execute.call_args_list[1]
+    assert "fail_chat_generation_dispatch" in str(fail_call[0][0])
+    assert fail_call[0][1]["generation_id"] == str(gen_id)
+    assert fail_call[0][1]["dispatch_token"] == str(dispatch_token)
+    assert "hydration failed" in fail_call[0][1]["error"]

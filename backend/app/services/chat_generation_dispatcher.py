@@ -17,6 +17,7 @@ Design constraints
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import uuid
 from typing import Any, Callable
@@ -29,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 # Maximum dispatch attempts before a generation is permanently failed.
 MAX_DISPATCH_ATTEMPTS = 5
+DEFAULT_MODAL_APP_NAME = "ai-tutor-api"
+DEFAULT_MODAL_FUNCTION_NAME = "process_chat_generation"
 
 
 class ChatGenerationDispatcher:
@@ -39,17 +42,26 @@ class ChatGenerationDispatcher:
         *,
         session_factory: Callable[..., Any] = service_role_session,
         modal_spawner: Callable[[str, str], Any] | None = None,
+        modal_app_name: str = DEFAULT_MODAL_APP_NAME,
+        modal_function_name: str = DEFAULT_MODAL_FUNCTION_NAME,
         max_attempts: int = MAX_DISPATCH_ATTEMPTS,
     ) -> None:
         self._session_factory = session_factory
         self._modal_spawner = modal_spawner
+        self._modal_app_name = modal_app_name
+        self._modal_function_name = modal_function_name
         self._max_attempts = max_attempts
 
     def _get_spawner(self) -> Callable[[str, str], Any]:
         if self._modal_spawner is not None:
             return self._modal_spawner
-        from deploy.modal_app import process_chat_generation  # noqa: PLC0415
-        return process_chat_generation.spawn
+        import modal  # noqa: PLC0415
+
+        modal_fn = modal.Function.from_name(
+            self._modal_app_name,
+            self._modal_function_name,
+        )
+        return modal_fn.spawn
 
     async def dispatch(self, generation_id: uuid.UUID) -> bool:
         """Claim dispatch authority and spawn the Modal worker.
@@ -84,11 +96,13 @@ class ChatGenerationDispatcher:
             dispatch_token,
         )
 
-        # Spawn Modal worker; forward only identifiers, never prompt text or secrets.
-        spawner = self._get_spawner()
+        # Resolve Modal worker and spawn; forward only identifiers, never prompt text or secrets.
         modal_call_id: str | None = None
         try:
+            spawner = self._get_spawner()
             call = spawner(str(generation_id), str(dispatch_token))
+            if inspect.isawaitable(call):
+                call = await call
             modal_call_id = getattr(call, "object_id", str(call))
             logger.info(
                 "chat_generation_modal_spawned generation_id=%s modal_call_id=%s",
