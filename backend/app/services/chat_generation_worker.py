@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from sqlalchemy import text
 
+from app.core.config import settings
 from app.core.observability import request_id_context
 from app.db.session import service_role_session
 from app.llm.base import GenerationOutcome, GenerationTerminal, TextDelta
@@ -19,6 +20,11 @@ from app.llm.factory import get_llm_provider_for_generation
 from app.rag.citation_service import CitationService
 from app.rag.output_guard import guard_generated_output
 from app.rag.prompt_builder import SourceEvidence
+from app.services.chat_generation_continuation import (
+    MIN_PROGRESS_CHARS_ON_CONTINUED_TRUNCATION,
+    build_continuation_prompt,
+    merge_continuation_segment,
+)
 from app.services.chat_generation_context import (
     GenerationContextSnapshot,
     SnapshotPreparationError,
@@ -83,6 +89,24 @@ class _CheckpointCounter:
         return self.sequence
 
 
+@dataclass
+class _StageExecutionResult:
+    """Result of one logical generation stage, including bounded MAX_TOKENS continuations."""
+
+    text: str
+    terminal: GenerationTerminal
+    outcome_state: str
+    outcome_reason: str
+    usage_snapshots: list[dict[str, int | None]]
+    total_calls: int
+    accepted_calls: int
+    continuation_attempts: int = 0
+    continuation_exhausted: bool = False
+    continuation_stop_reason: str | None = None
+    continuation_error_type: str | None = None
+    continuation_error_code: int | None = None
+
+
 class ChatGenerationWorker:
     """Run one generation using only its accepted immutable snapshot."""
 
@@ -95,6 +119,8 @@ class ChatGenerationWorker:
         token_counter: Callable[[str], int] | None = None,
         local_token_headroom_multiplier: float = LOCAL_TOKEN_HEADROOM_MULTIPLIER,
         max_output_chars: int = MAX_CHECKPOINT_CONTENT_CHARS,
+        max_continuations: int | None = None,
+        continuation_tail_chars: int | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._provider_factory = provider_factory
@@ -102,6 +128,18 @@ class ChatGenerationWorker:
         self._count_tokens = token_counter or StructureAwareChunker().count_tokens
         self._local_token_headroom_multiplier = max(1.0, float(local_token_headroom_multiplier))
         self._max_output_chars = max(1, int(max_output_chars))
+        configured_continuations = (
+            settings.LLM_MAX_CONTINUATION_ATTEMPTS
+            if max_continuations is None
+            else max_continuations
+        )
+        self._max_continuations = max(0, int(configured_continuations))
+        configured_tail = (
+            settings.LLM_CONTINUATION_TAIL_CHARS
+            if continuation_tail_chars is None
+            else continuation_tail_chars
+        )
+        self._continuation_tail_chars = max(500, int(configured_tail))
 
     def _local_token_guard_limit(self, max_output_tokens: int) -> int:
         return max(max_output_tokens, int(math.ceil(max_output_tokens * self._local_token_headroom_multiplier)))
@@ -413,7 +451,15 @@ class ChatGenerationWorker:
     ) -> tuple[str, dict[str, Any]]:
         plan = snapshot.prompt_plan
         raw_parts: list[str] = []
-        usage_snapshots: list[dict[str, int | None]] = []
+        total_calls = 0
+        final_stage_usage: dict[str, int | None] = {}
+        final_stage_accepted_calls = 1
+        total_continuation_attempts = 0
+        continuation_exhausted = False
+        continuation_stop_reason: str | None = None
+        continuation_error_type: str | None = None
+        continuation_error_code: int | None = None
+        failed_stage: str | None = None
         last_terminal: GenerationTerminal | None = None
         all_calls_completed = True
         outcome_state, outcome_reason = "completed", "generation_complete"
@@ -421,6 +467,8 @@ class ChatGenerationWorker:
         checkpoint_counter = _CheckpointCounter()
 
         for index, call in enumerate(plan):
+            if index > 0:
+                await self._check_stopped(generation_id, identity, signal_event, signal_box)
             prompt = call.prompt
             if snapshot.generation_path == "whole_document_summary":
                 from app.services.document_summary_service import DocumentSummaryService, _SummarySegment
@@ -440,13 +488,38 @@ class ChatGenerationWorker:
             if not prompt:
                 raise ValueError("Snapshot prompt call has no executable prompt")
             provider = self._provider_factory(call.generation_config)
-            call_text, terminal, usage = await self._consume_call(
-                provider, prompt, snapshot.system_instruction, call.max_output_tokens,
-                generation_id, identity, signal_event, signal_box, checkpoint_counter,
+            is_intermediate_summary = (
+                snapshot.generation_path == "whole_document_summary"
+                and call.stage not in ("direct", "reduce_final")
             )
-            usage_snapshots.append(usage)
+            stage_result = await self._consume_call_with_continuations(
+                provider,
+                prompt,
+                snapshot.system_instruction,
+                call.max_output_tokens,
+                generation_id,
+                identity,
+                signal_event,
+                signal_box,
+                checkpoint_counter,
+                allow_continuation=True,
+            )
+            call_text = stage_result.text
+            terminal = stage_result.terminal
+            usage = _aggregate_usage(stage_result.usage_snapshots)
+            total_calls += stage_result.total_calls
+            final_stage_usage = usage
+            final_stage_accepted_calls = stage_result.accepted_calls
+            total_continuation_attempts += stage_result.continuation_attempts
+            continuation_exhausted = continuation_exhausted or stage_result.continuation_exhausted
+            if stage_result.continuation_stop_reason is not None:
+                continuation_stop_reason = stage_result.continuation_stop_reason
+            if stage_result.continuation_error_type is not None:
+                continuation_error_type = stage_result.continuation_error_type
+            if stage_result.continuation_error_code is not None:
+                continuation_error_code = stage_result.continuation_error_code
             last_terminal = terminal
-            if terminal.status == GenerationOutcome.COMPLETED:
+            if stage_result.outcome_state == "completed":
                 if not call_text.strip():
                     if snapshot.generation_path == "whole_document_summary":
                         summary_plan = snapshot.whole_document_summary_plan or {}
@@ -462,6 +535,7 @@ class ChatGenerationWorker:
                             response_received=True,
                         )
                         outcome_state, outcome_reason = "failed", "empty_summary_output"
+                        failed_stage = call.stage
                     else:
                         outcome_state, outcome_reason = "failed", "empty_output"
                     all_calls_completed = False
@@ -482,8 +556,9 @@ class ChatGenerationWorker:
                     raw_parts.append(call_text)
                 continue
             all_calls_completed = False
-            outcome_state, outcome_reason = _terminal_result(terminal)
+            outcome_state, outcome_reason = stage_result.outcome_state, stage_result.outcome_reason
             if snapshot.generation_path == "whole_document_summary":
+                failed_stage = call.stage
                 summary_plan = snapshot.whole_document_summary_plan or {}
                 _log_summary_stage_diagnostic(
                     "document_summary_generation_incomplete",
@@ -501,10 +576,6 @@ class ChatGenerationWorker:
                         or bool(call_text)
                     ),
                 )
-            is_intermediate_summary = (
-                snapshot.generation_path == "whole_document_summary"
-                and call.stage not in ("direct", "reduce_final")
-            )
             if outcome_state in ("incomplete", "interrupted") and not is_intermediate_summary and call_text:
                 raw_parts.append(call_text)
             break
@@ -528,17 +599,39 @@ class ChatGenerationWorker:
                     raise ValueError("Captured summary reduction plan cannot fit input budget")
                 reduced = []
                 for group in groups:
+                    await self._check_stopped(generation_id, identity, signal_event, signal_box)
                     prompt = DocumentSummaryService._reduce_prompt(
                         str(summary_plan["query"]), doc, group, final=False,
                     )
-                    text_value, terminal, usage = await self._consume_call(
-                        self._provider_factory(plan[0].generation_config), prompt,
-                        snapshot.system_instruction, int(summary_plan["map_output_tokens"]),
-                        generation_id, identity, signal_event, signal_box, checkpoint_counter,
+                    reduce_stage = await self._consume_call_with_continuations(
+                        self._provider_factory(plan[0].generation_config),
+                        prompt,
+                        snapshot.system_instruction,
+                        int(summary_plan["map_output_tokens"]),
+                        generation_id,
+                        identity,
+                        signal_event,
+                        signal_box,
+                        checkpoint_counter,
+                        allow_continuation=True,
                     )
-                    usage_snapshots.append(usage)
+                    text_value = reduce_stage.text
+                    terminal = reduce_stage.terminal
+                    usage = _aggregate_usage(reduce_stage.usage_snapshots)
+                    total_calls += reduce_stage.total_calls
+                    final_stage_usage = usage
+                    final_stage_accepted_calls = reduce_stage.accepted_calls
+                    total_continuation_attempts += reduce_stage.continuation_attempts
+                    continuation_exhausted = continuation_exhausted or reduce_stage.continuation_exhausted
+                    if reduce_stage.continuation_stop_reason is not None:
+                        continuation_stop_reason = reduce_stage.continuation_stop_reason
+                    if reduce_stage.continuation_error_type is not None:
+                        continuation_error_type = reduce_stage.continuation_error_type
+                    if reduce_stage.continuation_error_code is not None:
+                        continuation_error_code = reduce_stage.continuation_error_code
                     last_terminal = terminal
-                    if terminal.status != GenerationOutcome.COMPLETED:
+                    if reduce_stage.outcome_state != "completed":
+                        failed_stage = "reduce_intermediate"
                         _log_summary_stage_diagnostic(
                             "document_summary_generation_incomplete",
                             document_id=str(summary_plan.get("document_id") or ""),
@@ -558,9 +651,10 @@ class ChatGenerationWorker:
                             ),
                         )
                         all_calls_completed = False
-                        outcome_state, outcome_reason = _terminal_result(terminal)
+                        outcome_state, outcome_reason = reduce_stage.outcome_state, reduce_stage.outcome_reason
                         break
                     if not text_value.strip():
+                        failed_stage = "reduce_intermediate"
                         _log_summary_stage_diagnostic(
                             "document_summary_generation_empty",
                             document_id=str(summary_plan.get("document_id") or ""),
@@ -588,17 +682,39 @@ class ChatGenerationWorker:
                 if reduction_calls > 8:
                     raise ValueError("Summary reduction exceeded bounded levels")
             if all_calls_completed:
+                await self._check_stopped(generation_id, identity, signal_event, signal_box)
                 final_prompt = DocumentSummaryService._reduce_prompt(
                     str(summary_plan["query"]), doc, segments, final=True,
                 )
-                final_text, terminal, usage = await self._consume_call(
-                    self._provider_factory(plan[0].generation_config), final_prompt,
-                    snapshot.system_instruction, int(summary_plan["final_output_tokens"]),
-                    generation_id, identity, signal_event, signal_box, checkpoint_counter,
+                final_stage = await self._consume_call_with_continuations(
+                    self._provider_factory(plan[0].generation_config),
+                    final_prompt,
+                    snapshot.system_instruction,
+                    int(summary_plan["final_output_tokens"]),
+                    generation_id,
+                    identity,
+                    signal_event,
+                    signal_box,
+                    checkpoint_counter,
+                    allow_continuation=True,
                 )
-                usage_snapshots.append(usage)
+                final_text = final_stage.text
+                terminal = final_stage.terminal
+                usage = _aggregate_usage(final_stage.usage_snapshots)
+                total_calls += final_stage.total_calls
+                final_stage_usage = usage
+                final_stage_accepted_calls = final_stage.accepted_calls
+                total_continuation_attempts += final_stage.continuation_attempts
+                continuation_exhausted = continuation_exhausted or final_stage.continuation_exhausted
+                if final_stage.continuation_stop_reason is not None:
+                    continuation_stop_reason = final_stage.continuation_stop_reason
+                if final_stage.continuation_error_type is not None:
+                    continuation_error_type = final_stage.continuation_error_type
+                if final_stage.continuation_error_code is not None:
+                    continuation_error_code = final_stage.continuation_error_code
                 last_terminal = terminal
-                if terminal.status != GenerationOutcome.COMPLETED:
+                if final_stage.outcome_state != "completed":
+                    failed_stage = "reduce_final"
                     _log_summary_stage_diagnostic(
                         "document_summary_generation_incomplete",
                         document_id=str(summary_plan.get("document_id") or ""),
@@ -618,10 +734,11 @@ class ChatGenerationWorker:
                         ),
                     )
                     all_calls_completed = False
-                    outcome_state, outcome_reason = _terminal_result(terminal)
+                    outcome_state, outcome_reason = final_stage.outcome_state, final_stage.outcome_reason
                     if outcome_state in ("incomplete", "interrupted") and final_text:
                         raw_parts = [final_text]
                 elif not final_text.strip():
+                    failed_stage = "reduce_final"
                     _log_summary_stage_diagnostic(
                         "document_summary_generation_empty",
                         document_id=str(summary_plan.get("document_id") or ""),
@@ -641,40 +758,304 @@ class ChatGenerationWorker:
                     raw_parts = [final_text]
 
         raw_text = "".join(raw_parts)
-        latest_usage = usage_snapshots[-1] if usage_snapshots else {}
         metadata: dict[str, Any] = {
             "provider": plan[0].generation_config.provider,
             "model": plan[0].generation_config.model,
             "generation_config_version": plan[0].generation_config.generation_config_version,
-            "usage": latest_usage,
-            "calls": len(usage_snapshots),
+            "usage": final_stage_usage,
+            "calls": total_calls,
+            "continuation_attempts": total_continuation_attempts,
         }
+        if continuation_exhausted:
+            metadata["continuation_exhausted"] = True
+        if continuation_stop_reason is not None:
+            metadata["continuation_stop_reason"] = continuation_stop_reason
+        if failed_stage is not None:
+            metadata["failed_stage"] = failed_stage
         if last_terminal is not None:
-            metadata.update(_safe_terminal_metadata(last_terminal, latest_usage))
+            metadata.update(_safe_terminal_metadata(last_terminal, final_stage_usage))
+        if continuation_error_type is not None:
+            metadata["error_type"] = continuation_error_type
+        if continuation_error_code is not None:
+            metadata["error_code"] = continuation_error_code
         output_cap = (
             int(snapshot.whole_document_summary_plan["final_output_tokens"])
             if snapshot.generation_path == "whole_document_summary" and snapshot.whole_document_summary_plan
             else max(call.max_output_tokens for call in plan)
         )
+        aggregate_output_cap = output_cap * max(1, final_stage_accepted_calls)
         if all_calls_completed:
-            provider_output_tokens = latest_usage.get("output_tokens")
-            if isinstance(provider_output_tokens, int) and provider_output_tokens > output_cap:
+            provider_output_tokens = final_stage_usage.get("output_tokens")
+            if isinstance(provider_output_tokens, int) and provider_output_tokens > aggregate_output_cap:
                 return "", {"state": "failed", "reason": "output_limit_exceeded", "metadata": metadata}
             if (
                 len(raw_text) > self._max_output_chars
                 or (
                     not isinstance(provider_output_tokens, int)
-                    and self._count_tokens(raw_text) > self._local_token_guard_limit(output_cap)
+                    and self._count_tokens(raw_text) > self._local_token_guard_limit(aggregate_output_cap)
                 )
             ):
                 return "", {"state": "failed", "reason": "output_limit_exceeded", "metadata": metadata}
         return raw_text, {"state": outcome_state, "reason": outcome_reason, "metadata": metadata}
+
+    async def _check_stopped(
+        self,
+        generation_id: uuid.UUID,
+        identity: WorkerIdentity,
+        signal_event: asyncio.Event,
+        signal_box: list[WorkerSignal],
+    ) -> None:
+        """Immediately raise _WorkerStopped if cancellation or lease loss occurred."""
+        if signal_event.is_set():
+            raise _WorkerStopped(signal_box[-1] if signal_box else WorkerSignal(lease_lost=True))
+        stop_signal = await self._resolve_stopped(generation_id, identity)
+        if stop_signal is not None:
+            raise _WorkerStopped(stop_signal)
+
+    async def _consume_call_with_continuations(
+        self,
+        provider: Any,
+        prompt: str,
+        system_instruction: str,
+        max_output_tokens: int,
+        generation_id: uuid.UUID,
+        identity: WorkerIdentity,
+        signal_event: asyncio.Event,
+        signal_box: list[WorkerSignal],
+        checkpoint_counter: _CheckpointCounter,
+        *,
+        allow_continuation: bool,
+    ) -> _StageExecutionResult:
+        """Run one logical stage and perform bounded automatic continuation on MAX_TOKENS."""
+        call_text, terminal, usage = await self._consume_call(
+            provider,
+            prompt,
+            system_instruction,
+            max_output_tokens,
+            generation_id,
+            identity,
+            signal_event,
+            signal_box,
+            checkpoint_counter,
+        )
+        accepted_usages: list[dict[str, int | None]] = [usage]
+        total_calls = 1
+        accepted_calls = 1
+
+        # Enforce per-call provider token budget on the initial call.
+        initial_output_tokens = usage.get("output_tokens")
+        if (
+            terminal.status == GenerationOutcome.COMPLETED
+            and isinstance(initial_output_tokens, int)
+            and initial_output_tokens > max_output_tokens
+        ):
+            return _StageExecutionResult(
+                text="",
+                terminal=terminal,
+                outcome_state="failed",
+                outcome_reason="output_limit_exceeded",
+                usage_snapshots=accepted_usages,
+                total_calls=total_calls,
+                accepted_calls=accepted_calls,
+            )
+
+        if (
+            not allow_continuation
+            or terminal.status != GenerationOutcome.INCOMPLETE
+            or self._max_continuations <= 0
+            or not call_text.strip()
+        ):
+            outcome_state, outcome_reason = _terminal_result(terminal)
+            return _StageExecutionResult(
+                text=call_text,
+                terminal=terminal,
+                outcome_state=outcome_state,
+                outcome_reason=outcome_reason,
+                usage_snapshots=accepted_usages,
+                total_calls=total_calls,
+                accepted_calls=accepted_calls,
+            )
+
+        accumulated_text = call_text
+        accepted_terminal = terminal
+        continuation_attempts = 0
+        continuation_exhausted = False
+        continuation_stop_reason: str | None = None
+        continuation_error_type: str | None = None
+        continuation_error_code: int | None = None
+        outcome_state, outcome_reason = "incomplete", "max_tokens"
+
+        for attempt in range(1, self._max_continuations + 1):
+            # Immediately respect user cancellation or lease loss between continuation attempts.
+            await self._check_stopped(generation_id, identity, signal_event, signal_box)
+
+            if len(accumulated_text) >= self._max_output_chars:
+                continuation_stop_reason = "max_output_chars"
+                break
+
+            continuation_prompt = build_continuation_prompt(
+                prompt,
+                accumulated_text,
+                attempt=attempt,
+                max_attempts=self._max_continuations,
+                max_tail_chars=self._continuation_tail_chars,
+            )
+            continuation_attempts += 1
+            total_calls += 1
+
+            try:
+                cont_text, cont_terminal, cont_usage = await self._consume_call(
+                    provider,
+                    continuation_prompt,
+                    system_instruction,
+                    max_output_tokens,
+                    generation_id,
+                    identity,
+                    signal_event,
+                    signal_box,
+                    checkpoint_counter,
+                    accumulated_prefix=accumulated_text,
+                )
+            except (_WorkerStopped, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                err_name = type(exc).__name__
+                safe_err = (err_name if err_name.isidentifier() else "ProviderError")[:64]
+                logger.warning(
+                    "chat_generation_continuation_failed generation_id=%s attempt=%d category=%s",
+                    generation_id,
+                    attempt,
+                    safe_err,
+                )
+                continuation_error_type = safe_err
+                if err_name in _INTERRUPTED_ERROR_TYPES or isinstance(exc, (TimeoutError, ConnectionError)):
+                    outcome_state = "interrupted"
+                    outcome_reason = (
+                        "provider_timeout"
+                        if isinstance(exc, TimeoutError) or "Timeout" in err_name
+                        else "network_interrupted"
+                    )
+                    continuation_stop_reason = outcome_reason
+                else:
+                    outcome_state = "incomplete"
+                    outcome_reason = "continuation_failed"
+                    continuation_stop_reason = "provider_error"
+                break
+
+            cont_out_tokens = cont_usage.get("output_tokens")
+            if (
+                cont_terminal.status == GenerationOutcome.COMPLETED
+                and isinstance(cont_out_tokens, int)
+                and cont_out_tokens > max_output_tokens
+            ):
+                return _StageExecutionResult(
+                    text="",
+                    terminal=cont_terminal,
+                    outcome_state="failed",
+                    outcome_reason="output_limit_exceeded",
+                    usage_snapshots=[*accepted_usages, cont_usage],
+                    total_calls=total_calls,
+                    accepted_calls=accepted_calls + 1,
+                    continuation_attempts=continuation_attempts,
+                    continuation_stop_reason="output_limit_exceeded",
+                )
+
+            if cont_terminal.status == GenerationOutcome.BLOCKED:
+                accepted_terminal = cont_terminal
+                if any(val is not None for val in cont_usage.values()):
+                    accepted_usages.append(cont_usage)
+                outcome_state, outcome_reason = "blocked", "provider_blocked"
+                continuation_stop_reason = "provider_blocked"
+                accumulated_text = ""
+                break
+
+            if cont_terminal.status == GenerationOutcome.FAILED:
+                if isinstance(cont_terminal.error_type, str) and cont_terminal.error_type.isidentifier():
+                    continuation_error_type = cont_terminal.error_type[:64]
+                if type(cont_terminal.error_code) is int and 100 <= cont_terminal.error_code <= 599:
+                    continuation_error_code = cont_terminal.error_code
+                if cont_terminal.error_type in _INTERRUPTED_ERROR_TYPES:
+                    if cont_text:
+                        partial_merge = merge_continuation_segment(accumulated_text, cont_text)
+                        if partial_merge.is_valid_progress and len(partial_merge.merged_text) <= self._max_output_chars:
+                            accumulated_text = partial_merge.merged_text
+                    outcome_state = "interrupted"
+                    outcome_reason = (
+                        "provider_timeout"
+                        if "Timeout" in (cont_terminal.error_type or "")
+                        else "network_interrupted"
+                    )
+                    continuation_stop_reason = outcome_reason
+                else:
+                    outcome_state = "incomplete"
+                    outcome_reason = "continuation_failed"
+                    continuation_stop_reason = "provider_error"
+                break
+
+            if cont_terminal.status == GenerationOutcome.UNVERIFIED:
+                outcome_state = "incomplete"
+                outcome_reason = "continuation_unverified"
+                continuation_stop_reason = "unverified"
+                break
+
+            merged = merge_continuation_segment(accumulated_text, cont_text)
+            if not merged.is_valid_progress:
+                outcome_state = "incomplete"
+                outcome_reason = "max_tokens"
+                continuation_stop_reason = f"invalid_{merged.reject_reason or 'empty'}"
+                break
+
+            if len(merged.merged_text) > self._max_output_chars:
+                outcome_state = "incomplete"
+                outcome_reason = "max_tokens"
+                continuation_stop_reason = "max_output_chars"
+                break
+
+            accumulated_text = merged.merged_text
+            accepted_usages.append(cont_usage)
+            accepted_terminal = cont_terminal
+            accepted_calls += 1
+
+            if cont_terminal.status == GenerationOutcome.COMPLETED:
+                outcome_state = "completed"
+                outcome_reason = "generation_complete"
+                break
+
+            if len(merged.appended_text.strip()) < MIN_PROGRESS_CHARS_ON_CONTINUED_TRUNCATION:
+                outcome_state = "incomplete"
+                outcome_reason = "max_tokens"
+                continuation_stop_reason = "minimal_progress"
+                break
+
+            if attempt >= self._max_continuations:
+                outcome_state = "incomplete"
+                outcome_reason = "max_tokens"
+                continuation_exhausted = True
+                continuation_stop_reason = "max_attempts"
+                break
+
+        return _StageExecutionResult(
+            text=accumulated_text,
+            terminal=accepted_terminal,
+            outcome_state=outcome_state,
+            outcome_reason=outcome_reason,
+            usage_snapshots=accepted_usages,
+            total_calls=total_calls,
+            accepted_calls=accepted_calls,
+            continuation_attempts=continuation_attempts,
+            continuation_exhausted=continuation_exhausted,
+            continuation_stop_reason=continuation_stop_reason,
+            continuation_error_type=continuation_error_type,
+            continuation_error_code=continuation_error_code,
+        )
 
     async def _consume_call(
         self, provider: Any, prompt: str, system_instruction: str, max_output_tokens: int,
         generation_id: uuid.UUID, identity: WorkerIdentity, signal_event: asyncio.Event,
         signal_box: list[WorkerSignal],
         checkpoint_counter: _CheckpointCounter | None = None,
+        *,
+        accumulated_prefix: str = "",
     ) -> tuple[str, GenerationTerminal, dict[str, int | None]]:
         parts: list[str] = []
         counter = checkpoint_counter if checkpoint_counter is not None else _CheckpointCounter()
@@ -714,10 +1095,11 @@ class ChatGenerationWorker:
                         raise ValueError("Provider emitted text after terminal event")
                     parts.append(event.text)
                     value = "".join(parts)
-                    if len(value) > self._max_output_chars or self._count_tokens(value) > local_token_limit:
+                    combined = accumulated_prefix + value if accumulated_prefix else value
+                    if len(combined) > self._max_output_chars or self._count_tokens(value) > local_token_limit:
                         raise ValueError("Provider output exceeded runaway safety limit")
                     seq = counter.next()
-                    ok = await self._checkpoint(generation_id, identity, seq, event.text, value)
+                    ok = await self._checkpoint(generation_id, identity, seq, event.text, combined)
                     if not ok:
                         stop_signal = await self._resolve_stopped(generation_id, identity)
                         if stop_signal is None:
@@ -876,6 +1258,19 @@ def _safe_usage(usage: Any) -> dict[str, int | None]:
         value = getattr(usage, name, None)
         result[name] = value if type(value) is int and value >= 0 else None
     return result
+
+
+def _aggregate_usage(usages: list[dict[str, int | None]]) -> dict[str, int | None]:
+    """Sum non-negative integer usage fields across initial and accepted continuation calls."""
+    if not usages:
+        return {}
+    if len(usages) == 1:
+        return dict(usages[0])
+    aggregated: dict[str, int | None] = {}
+    for name in ("input_tokens", "output_tokens", "total_tokens", "thoughts_tokens"):
+        values = [u.get(name) for u in usages if type(u.get(name)) is int and int(u[name]) >= 0]
+        aggregated[name] = sum(values) if values else None
+    return aggregated
 
 
 def _snapshot_sources(snapshot: GenerationContextSnapshot) -> list[SourceEvidence]:

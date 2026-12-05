@@ -115,10 +115,15 @@ class Settings(BaseSettings):
     # User-facing chat answers use a separate larger budget; internal/non-chat
     # generation (including document summaries) continues to use LLM_MAX_OUTPUT_TOKENS.
     CHAT_MAX_OUTPUT_TOKENS: int = Field(default=8192, ge=128, le=8192)
-    LLM_MAX_OUTPUT_TOKENS: int = 2048
+    LLM_MAX_OUTPUT_TOKENS: int = Field(default=2048, ge=128, le=8192)
     LLM_STREAMING_TIMEOUT_SECONDS: float = Field(default=90.0, gt=0)
+    # Bounded automatic continuation when generation halts with finish_reason=MAX_TOKENS.
+    LLM_MAX_CONTINUATION_ATTEMPTS: int = Field(default=3, ge=0, le=5)
+    LLM_CONTINUATION_TAIL_CHARS: int = Field(default=6000, ge=500, le=24000)
     DOCUMENT_SUMMARY_INPUT_TOKEN_BUDGET: int = Field(default=12000, ge=1000, le=100000)
-    DOCUMENT_SUMMARY_MAP_OUTPUT_TOKENS: int = Field(default=512, ge=128, le=2048)
+    # 1024 absorbs Gemini medium thinking tokens + dense map/reduce notes while
+    # keeping worst-case continued segments (<= 4096) packable inside the 9000-token input budget.
+    DOCUMENT_SUMMARY_MAP_OUTPUT_TOKENS: int = Field(default=1024, ge=128, le=2048)
 
     # Phase 9: Web Search Fallback via Tavily Search API
     WEB_SEARCH_FALLBACK_ENABLED: bool = True

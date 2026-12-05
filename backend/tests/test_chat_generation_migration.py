@@ -27,6 +27,7 @@ MIGRATIONS = (
     "20261124120000_version_immutable_generation_configuration.sql",
     "20261125120000_add_get_due_queued_chat_generations.sql",
     "20261126120000_add_atomic_direct_chat_reply_rpc.sql",
+    "20261127120000_harden_c2_production_rpc_grants.sql",
 )
 
 

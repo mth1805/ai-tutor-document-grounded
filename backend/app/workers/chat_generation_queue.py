@@ -36,6 +36,8 @@ DEFAULT_CONCURRENCY = 5
 MAX_BATCH_LIMIT = 50
 DEFAULT_STALE_WORKER_LIMIT = 50
 MAX_STALE_WORKER_LIMIT = 100
+DEFAULT_DISCONNECT_RECONCILE_LIMIT = 50
+MAX_DISCONNECT_RECONCILE_LIMIT = 100
 
 
 async def fetch_due_generation_ids(
@@ -164,6 +166,82 @@ async def recover_stale_running_workers(
     return recovered_count
 
 
+async def fetch_disconnected_generation_candidates(
+    limit: int = DEFAULT_DISCONNECT_RECONCILE_LIMIT,
+    *,
+    session_factory: Callable[..., Any] = service_role_session,
+) -> list[uuid.UUID]:
+    """Query active generations whose disconnect grace window has elapsed."""
+    bounded_limit = max(1, min(limit, MAX_DISCONNECT_RECONCILE_LIMIT))
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "SELECT generation_id "
+                "  FROM public.chat_generation_runs "
+                " WHERE state IN ('queued', 'dispatching', 'running') "
+                "   AND disconnect_grace_started_at IS NOT NULL "
+                "   AND disconnect_grace_started_at <= clock_timestamp() - interval '15 seconds' "
+                " ORDER BY disconnect_grace_started_at ASC "
+                " LIMIT :limit"
+            ),
+            {"limit": bounded_limit},
+        )
+        rows = result.scalars().all()
+    candidates: list[uuid.UUID] = []
+    for row in rows:
+        try:
+            candidates.append(uuid.UUID(str(row)))
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "chat_generation_disconnect_candidate_invalid category=%s",
+                type(exc).__name__,
+            )
+    return candidates
+
+
+async def reconcile_disconnected_generations(
+    limit: int = DEFAULT_DISCONNECT_RECONCILE_LIMIT,
+    *,
+    session_factory: Callable[..., Any] = service_role_session,
+) -> int:
+    """Cancel/interrupt active generations whose subscribers have all disconnected past grace."""
+    candidates = await fetch_disconnected_generation_candidates(
+        limit=limit, session_factory=session_factory
+    )
+    if not candidates:
+        return 0
+
+    reconciled_count = 0
+    for gen_id in candidates:
+        try:
+            async with session_factory() as db:
+                result = await db.execute(
+                    text(
+                        "SELECT public.reconcile_chat_generation_disconnect("
+                        "    :generation_id"
+                        ") AS outcome"
+                    ),
+                    {"generation_id": str(gen_id)},
+                )
+                row = result.mappings().fetchone()
+                await db.commit()
+            outcome = str(row["outcome"]) if row and row["outcome"] is not None else ""
+            if outcome in ("interrupted", "cancel_requested"):
+                reconciled_count += 1
+                logger.info(
+                    "chat_generation_disconnect_reconciled generation_id=%s outcome=%s",
+                    gen_id,
+                    outcome,
+                )
+        except Exception as exc:
+            logger.warning(
+                "chat_generation_disconnect_reconcile_error generation_id=%s category=%s",
+                gen_id,
+                type(exc).__name__,
+            )
+    return reconciled_count
+
+
 async def poll_and_dispatch(
     *,
     limit: int = DEFAULT_BATCH_LIMIT,
@@ -176,6 +254,7 @@ async def poll_and_dispatch(
     Returns a summary dict with counts:
     - ``requeued_expired``: count of stale dispatch leases reclaimed
     - ``recovered_stale``: count of expired running worker leases recovered
+    - ``reconciled_disconnected``: count of abandoned subscriber generations reconciled
     - ``polled``: count of due generation IDs fetched
     - ``dispatched``: count of generations successfully claimed & spawned
     - ``skipped``: count of generations that were not claimed (already running/dispatched)
@@ -183,12 +262,16 @@ async def poll_and_dispatch(
     """
     requeued = await requeue_expired_dispatches(session_factory=session_factory)
     recovered_stale = await recover_stale_running_workers(session_factory=session_factory)
+    reconciled_disconnected = await reconcile_disconnected_generations(
+        session_factory=session_factory
+    )
 
     due_ids = await fetch_due_generation_ids(limit=limit, session_factory=session_factory)
     if not due_ids:
         return {
             "requeued_expired": requeued,
             "recovered_stale": recovered_stale,
+            "reconciled_disconnected": reconciled_disconnected,
             "polled": 0,
             "dispatched": 0,
             "skipped": 0,
@@ -228,17 +311,19 @@ async def poll_and_dispatch(
     summary = {
         "requeued_expired": requeued,
         "recovered_stale": recovered_stale,
+        "reconciled_disconnected": reconciled_disconnected,
         "polled": len(due_ids),
         "dispatched": dispatched_count,
         "skipped": skipped_count,
         "failed": failed_count,
     }
     logger.info(
-        "chat_generation_poll_batch_finished polled=%d dispatched=%d skipped=%d failed=%d recovered_stale=%d",
+        "chat_generation_poll_batch_finished polled=%d dispatched=%d skipped=%d failed=%d recovered_stale=%d reconciled_disconnected=%d",
         summary["polled"],
         summary["dispatched"],
         summary["skipped"],
         summary["failed"],
         summary["recovered_stale"],
+        summary["reconciled_disconnected"],
     )
     return summary

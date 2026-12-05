@@ -1,5 +1,6 @@
 import logging
 import json
+import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 from fastapi import Depends, HTTPException, status
@@ -104,6 +105,33 @@ async def get_db(
 
     async with AsyncSessionLocal() as session:
         session.info["rls_user_id"] = current_user.id
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            await session.close()
+
+
+@asynccontextmanager
+async def authenticated_user_session(
+    *, verified_user: AuthenticatedUser,
+) -> AsyncGenerator[AsyncSession, None]:
+    """Open an RLS-scoped authenticated session bound to a verified user.
+
+    The SQLAlchemy ``after_begin`` hook applies ``SET LOCAL ROLE authenticated``
+    and transaction-local ``request.jwt.claims`` / ``request.jwt.claim.sub``
+    from ``session.info["rls_user_id"]`` so ``auth.uid()`` and owner-scoped RLS
+    policies are enforced on every transaction.
+    """
+    if AsyncSessionLocal is None:
+        raise RuntimeError("Authenticated database session is not configured")
+    if not isinstance(verified_user, AuthenticatedUser) or not isinstance(verified_user.id, uuid.UUID):
+        raise ValueError("A verified AuthenticatedUser with a valid UUID is required")
+
+    async with AsyncSessionLocal() as session:
+        session.info["rls_user_id"] = verified_user.id
         try:
             yield session
         except Exception:

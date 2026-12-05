@@ -59,6 +59,11 @@ def _make_mock_session(execute_results: list[Any]) -> Any:
                 mock_result.mappings().fetchall.return_value = []
                 return mock_result
 
+        # Check if this is the disconnected subscriber candidates query
+        if "disconnect_grace_started_at" in sql and "chat_generation_runs" in sql:
+            mock_result.scalars().all.return_value = []
+            return mock_result
+
         if idx < len(results_list):
             val = results_list[idx]
             idx += 1

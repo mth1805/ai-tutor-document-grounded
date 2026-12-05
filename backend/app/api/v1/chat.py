@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import AuthenticatedUser, get_current_user
@@ -20,6 +21,7 @@ from app.services.conversation_service import (
 from app.services.rag_service import RAGService
 from app.services.document_reference import DocumentReferenceResolver
 from app.services.chat_generation_context import (
+    SnapshotPreparationError,
     accept_generation_snapshot,
     prepare_generation_context,
 )
@@ -29,8 +31,35 @@ from app.rag.prompt_builder import ChatMode
 
 logger = logging.getLogger(__name__)
 _DEFAULT_SERVICE_ROLE_SESSION = service_role_session
+_BACKGROUND_DISPATCH_TASKS: set[asyncio.Task] = set()
 
 router = APIRouter(prefix="/conversations/{conversation_id}/chat", tags=["chat"])
+
+
+def _dbapi_sqlstate(exc: BaseException) -> Optional[str]:
+    orig = getattr(exc, "orig", None)
+    return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+
+
+def _schedule_dispatch(generation_id: uuid.UUID) -> asyncio.Task:
+    """Schedule immediate background dispatch with strong task retention and safe error logging."""
+    task = asyncio.create_task(dispatch_generation(generation_id))
+    _BACKGROUND_DISPATCH_TASKS.add(task)
+
+    def _on_done(done_task: asyncio.Task) -> None:
+        _BACKGROUND_DISPATCH_TASKS.discard(done_task)
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            logger.warning(
+                "chat_generation_background_dispatch_error generation_id=%s category=%s",
+                generation_id,
+                type(exc).__name__,
+            )
+
+    task.add_done_callback(_on_done)
+    return task
 
 
 async def _persist_direct_reply_messages(
@@ -225,25 +254,60 @@ async def stream_chat_message(
     prepared = prep_result["prepared"]
     generation_id = uuid.uuid4()
 
-    async with service_role_session(verified_user=current_user) as service_db:
-        await accept_generation_snapshot(
-            service_db,
-            generation_id=generation_id,
-            conversation_id=conversation_id,
-            current_user=current_user,
-            expected_conversation_version=conversation.conversation_version,
-            fingerprint=prep_result["fingerprint"],
-            content=payload.content,
-            normalized_mode=prep_result["normalized_mode"],
-            workspace_id=conversation.workspace_id,
-            document_id=payload.document_id,
-            active_document_id=payload.active_document_id,
-            prepared=prepared,
-            resolved_document_id=prep_result.get("resolved_document_id"),
-        )
+    try:
+        async with service_role_session(verified_user=current_user) as service_db:
+            await accept_generation_snapshot(
+                service_db,
+                generation_id=generation_id,
+                conversation_id=conversation_id,
+                current_user=current_user,
+                expected_conversation_version=conversation.conversation_version,
+                fingerprint=prep_result["fingerprint"],
+                content=payload.content,
+                normalized_mode=prep_result["normalized_mode"],
+                workspace_id=conversation.workspace_id,
+                document_id=payload.document_id,
+                active_document_id=payload.active_document_id,
+                prepared=prepared,
+                resolved_document_id=prep_result.get("resolved_document_id"),
+            )
+    except ActiveGenerationConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except SnapshotPreparationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except DBAPIError as exc:
+        sqlstate = _dbapi_sqlstate(exc)
+        err_text = str(exc)
+        if sqlstate == "PZ001" or "ACTIVE_GENERATION_EXISTS" in err_text:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An active generation is already in progress for this conversation.",
+            ) from exc
+        if sqlstate == "40001" or "STALE_CONVERSATION_CONTEXT" in err_text:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Conversation changed while preparing response. Please retry.",
+            ) from exc
+        if sqlstate == "23505":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A conflicting generation request is already recorded. Please retry.",
+            ) from exc
+        if sqlstate == "42501":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Conversation or selected document not found or unauthorized.",
+            ) from exc
+        raise
 
-    # 6. Immediate asynchronous dispatch trigger (fire-and-forget task)
-    asyncio.create_task(dispatch_generation(generation_id))
+    # 6. Immediate asynchronous dispatch trigger (retained background task; poller recovers on failure)
+    _schedule_dispatch(generation_id)
 
     # 7. Return status-based SSE stream
     stream_generator = stream_generation_lifecycle(
@@ -304,18 +368,26 @@ async def cancel_chat_generation(
                 detail="Unauthorized access to generation run.",
             )
 
-        # 3. Call cancel RPC as authenticated user
-        # In service_role session bound to user, set claim for request_chat_generation_cancel
-        await service_db.execute(
-            text("SELECT set_config('request.jwt.claim.sub', :user_id, true)"),
-            {"user_id": str(current_user.id)},
-        )
-        cancel_res = await service_db.execute(
-            text("SELECT * FROM public.request_chat_generation_cancel(:generation_id)"),
-            {"generation_id": str(generation_id)},
-        )
-        cancel_row = cancel_res.mappings().fetchone()
-        await service_db.commit()
+        # 3. Call cancel RPC as verified user (service_role_session binds JWT sub)
+        try:
+            await service_db.execute(
+                text("SELECT set_config('request.jwt.claim.sub', :user_id, true)"),
+                {"user_id": str(current_user.id)},
+            )
+            cancel_res = await service_db.execute(
+                text("SELECT * FROM public.request_chat_generation_cancel(:generation_id)"),
+                {"generation_id": str(generation_id)},
+            )
+            cancel_row = cancel_res.mappings().fetchone()
+            await service_db.commit()
+        except DBAPIError as exc:
+            await service_db.rollback()
+            if _dbapi_sqlstate(exc) == "42501":
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Generation run not found.",
+                ) from exc
+            raise
 
         state = cancel_row["state"] if cancel_row else "cancel_requested"
         asst_id = cancel_row["assistant_message_id"] if cancel_row else None

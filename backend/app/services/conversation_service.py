@@ -262,6 +262,10 @@ class ConversationService:
         assistant_generation_metadata: Optional[dict] = None,
     ) -> Optional[Tuple[Message, Message]]:
         """Atomically persist a user + assistant message pair in a single transaction."""
+        if user_data.role != "user":
+            raise ValueError("User message in pair must have role='user'")
+        if assistant_data.role != "assistant":
+            raise ValueError("Assistant message in pair must have role='assistant'")
         if assistant_generation_status not in _SUPPORTED_GENERATION_STATUSES:
             raise ValueError(
                 "Assistant messages require a supported generation_status"
@@ -330,6 +334,10 @@ class ConversationService:
         service-role session bound to the verified user so the conversation row lock
         (FOR UPDATE), active-run check, and both message inserts occur in one transaction.
         """
+        if user_data.role != "user":
+            raise ValueError("User message in direct reply pair must have role='user'")
+        if assistant_data.role != "assistant":
+            raise ValueError("Assistant message in direct reply pair must have role='assistant'")
         if assistant_generation_status not in _SUPPORTED_GENERATION_STATUSES:
             raise ValueError(
                 "Assistant messages require a supported generation_status"

@@ -31,7 +31,8 @@ from typing import Any, AsyncGenerator, Callable
 
 from sqlalchemy import text
 
-from app.db.session import AsyncSessionLocal, service_role_session
+from app.core.security import AuthenticatedUser
+from app.db.session import authenticated_user_session, service_role_session
 
 logger = logging.getLogger(__name__)
 
@@ -54,21 +55,37 @@ async def stream_generation_lifecycle(
     poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
     max_timeout: float = DEFAULT_MAX_STREAM_SECONDS,
     session_factory: Callable[..., Any] | None = None,
+    authenticated_session_factory: Callable[..., Any] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream lifecycle state changes and final response for a chat generation."""
+    if not isinstance(user_id, uuid.UUID):
+        raise ValueError("A valid verified user_id UUID is required")
+
     subscriber_id = uuid.uuid4()
-    effective_session_factory = session_factory or service_role_session
+    verified_user = AuthenticatedUser(id=user_id, email="")
+
+    def _open_session():
+        if session_factory is not None:
+            return session_factory()
+        return service_role_session(verified_user=verified_user)
+
+    def _open_authenticated_session(bound_user: AuthenticatedUser):
+        if authenticated_session_factory is not None:
+            return authenticated_session_factory(verified_user=bound_user)
+        if session_factory is not None:
+            return session_factory()
+        return authenticated_user_session(verified_user=bound_user)
 
     # Send initial event immediately
     yield format_sse(initial_event, {"generation_id": str(generation_id), "status": initial_event})
 
     last_emitted_state: str = initial_event
-    start_time = asyncio.get_event_loop().time()
+    start_time = asyncio.get_running_loop().time()
     last_renew_time = start_time
 
     # Register initial subscriber lease
     try:
-        async with effective_session_factory() as db:
+        async with _open_session() as db:
             await db.execute(
                 text(
                     "SELECT public.upsert_chat_generation_subscriber("
@@ -91,7 +108,7 @@ async def stream_generation_lifecycle(
 
     try:
         while True:
-            now = asyncio.get_event_loop().time()
+            now = asyncio.get_running_loop().time()
             if now - start_time > max_timeout:
                 logger.warning("chat_sse_timeout generation_id=%s", generation_id)
                 yield format_sse(
@@ -107,7 +124,7 @@ async def stream_generation_lifecycle(
             # Periodically renew subscriber lease
             if now - last_renew_time >= SUBSCRIBER_RENEW_INTERVAL_SECONDS:
                 try:
-                    async with effective_session_factory() as db:
+                    async with _open_session() as db:
                         await db.execute(
                             text(
                                 "SELECT public.upsert_chat_generation_subscriber("
@@ -128,10 +145,10 @@ async def stream_generation_lifecycle(
             # Query current generation run state
             state_row = None
             try:
-                async with effective_session_factory() as db:
+                async with _open_session() as db:
                     result = await db.execute(
                         text(
-                            "SELECT state, assistant_message_id, cancel_reason "
+                            "SELECT state, assistant_message_id, cancel_reason, conversation_id, user_id "
                             "FROM public.chat_generation_runs "
                             "WHERE generation_id = :generation_id AND user_id = :user_id"
                         ),
@@ -161,10 +178,28 @@ async def stream_generation_lifecycle(
 
             current_state = str(state_row["state"])
             asst_msg_id = state_row["assistant_message_id"]
+            run_user_id = state_row.get("user_id") if hasattr(state_row, "get") else None
+            run_conversation_id = state_row.get("conversation_id") if hasattr(state_row, "get") else None
 
             # Terminal states
             if current_state in ("completed", "incomplete", "interrupted", "blocked", "failed", "unverified"):
-                # Fetch finalized message content
+                if run_user_id is not None and uuid.UUID(str(run_user_id)) != user_id:
+                    logger.error(
+                        "chat_sse_owner_mismatch generation_id=%s",
+                        generation_id,
+                    )
+                    yield format_sse(
+                        "failed",
+                        {
+                            "generation_id": str(generation_id),
+                            "status": "failed",
+                            "error": "Unable to verify ownership of the finalized response.",
+                            "generation_status": "failed",
+                        },
+                    )
+                    break
+
+                # Fetch finalized message content through an authenticated, RLS-enforced session
                 msg_content = ""
                 citations: list[dict[str, Any]] = []
                 generation_status = current_state
@@ -172,45 +207,91 @@ async def stream_generation_lifecycle(
                 web_sources: list[dict[str, Any]] = []
 
                 if asst_msg_id:
+                    owner_user = AuthenticatedUser(
+                        id=uuid.UUID(str(run_user_id)) if run_user_id is not None else user_id,
+                        email="",
+                    )
+                    msg_row = None
                     try:
-                        async with effective_session_factory() as db:
-                            msg_result = await db.execute(
-                                text(
-                                    "SELECT id, content, citations, generation_status, generation_metadata "
-                                    "FROM public.messages WHERE id = :msg_id"
-                                ),
-                                {"msg_id": str(asst_msg_id)},
-                            )
+                        async with _open_authenticated_session(owner_user) as auth_db:
+                            if run_conversation_id is not None:
+                                msg_result = await auth_db.execute(
+                                    text(
+                                        "SELECT id, content, citations, generation_status, generation_metadata "
+                                        "FROM public.messages "
+                                        "WHERE id = :msg_id AND conversation_id = :conversation_id"
+                                    ),
+                                    {
+                                        "msg_id": str(asst_msg_id),
+                                        "conversation_id": str(run_conversation_id),
+                                    },
+                                )
+                            else:
+                                msg_result = await auth_db.execute(
+                                    text(
+                                        "SELECT id, content, citations, generation_status, generation_metadata "
+                                        "FROM public.messages WHERE id = :msg_id"
+                                    ),
+                                    {"msg_id": str(asst_msg_id)},
+                                )
                             msg_row = msg_result.mappings().fetchone()
-                            if msg_row:
-                                msg_content = msg_row["content"] or ""
-                                raw_citations = msg_row["citations"]
-                                if isinstance(raw_citations, list):
-                                    citations = raw_citations
-                                elif isinstance(raw_citations, str):
-                                    try:
-                                        citations = json.loads(raw_citations)
-                                    except Exception:
-                                        citations = []
-                                generation_status = msg_row["generation_status"] or current_state
-                                raw_meta = msg_row.get("generation_metadata")
-                                if isinstance(raw_meta, dict):
-                                    generation_metadata = raw_meta
-                                elif isinstance(raw_meta, str):
-                                    try:
-                                        parsed_meta = json.loads(raw_meta)
-                                        if isinstance(parsed_meta, dict):
-                                            generation_metadata = parsed_meta
-                                    except Exception:
-                                        generation_metadata = None
-                                if generation_metadata and isinstance(generation_metadata.get("web_sources"), list):
-                                    web_sources = generation_metadata["web_sources"]
                     except Exception as exc:
-                        logger.warning(
+                        logger.error(
                             "chat_sse_message_fetch_error generation_id=%s category=%s",
                             generation_id,
                             type(exc).__name__,
                         )
+                        yield format_sse(
+                            "failed",
+                            {
+                                "generation_id": str(generation_id),
+                                "status": "failed",
+                                "message_id": str(asst_msg_id),
+                                "error": "Unable to retrieve the finalized response. Please reload the conversation.",
+                                "generation_status": "failed",
+                            },
+                        )
+                        break
+
+                    if not msg_row:
+                        logger.error(
+                            "chat_sse_message_not_accessible generation_id=%s",
+                            generation_id,
+                        )
+                        yield format_sse(
+                            "failed",
+                            {
+                                "generation_id": str(generation_id),
+                                "status": "failed",
+                                "message_id": str(asst_msg_id),
+                                "error": "Unable to retrieve the finalized response. Please reload the conversation.",
+                                "generation_status": "failed",
+                            },
+                        )
+                        break
+
+                    msg_content = msg_row["content"] or ""
+                    raw_citations = msg_row["citations"]
+                    if isinstance(raw_citations, list):
+                        citations = raw_citations
+                    elif isinstance(raw_citations, str):
+                        try:
+                            citations = json.loads(raw_citations)
+                        except Exception:
+                            citations = []
+                    generation_status = msg_row["generation_status"] or current_state
+                    raw_meta = msg_row.get("generation_metadata")
+                    if isinstance(raw_meta, dict):
+                        generation_metadata = raw_meta
+                    elif isinstance(raw_meta, str):
+                        try:
+                            parsed_meta = json.loads(raw_meta)
+                            if isinstance(parsed_meta, dict):
+                                generation_metadata = parsed_meta
+                        except Exception:
+                            generation_metadata = None
+                    if generation_metadata and isinstance(generation_metadata.get("web_sources"), list):
+                        web_sources = generation_metadata["web_sources"]
 
                 # Map terminal event name distinctly
                 solver_meta = (
@@ -330,7 +411,7 @@ async def stream_generation_lifecycle(
     finally:
         # Release subscriber lease on stream termination or disconnect
         try:
-            async with effective_session_factory() as db:
+            async with _open_session() as db:
                 await db.execute(
                     text(
                         "SELECT public.release_chat_generation_subscriber("

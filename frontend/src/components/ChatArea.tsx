@@ -49,8 +49,10 @@ export function ChatArea() {
 
   const [inputValue, setInputValue] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
   const [generationStatus, setGenerationStatus] = useState<string | null>(null);
   const [activeGenerationId, setActiveGenerationId] = useState<string | null>(null);
+  const [activeAsstMsgId, setActiveAsstMsgId] = useState<string | null>(null);
   const [isCreatingConv, setIsCreatingConv] = useState(false);
 
   // Pedagogical Chat Mode
@@ -59,6 +61,8 @@ export function ChatArea() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeAsstMsgIdRef = useRef<string | null>(null);
+  const activeGenerationIdRef = useRef<string | null>(null);
+  const stopFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -119,6 +123,9 @@ export function ChatArea() {
     // 2. Optimistic Assistant Message placeholder
     const tempAsstMsgId = `temp-asst-${Date.now()}`;
     activeAsstMsgIdRef.current = tempAsstMsgId;
+    setActiveAsstMsgId(tempAsstMsgId);
+    activeGenerationIdRef.current = null;
+    setIsStopping(false);
     const asstMsg: Message = {
       id: tempAsstMsgId,
       conversation_id: conversationId,
@@ -149,6 +156,7 @@ export function ChatArea() {
         token,
         {
           onGenerationId: (genId) => {
+            activeGenerationIdRef.current = genId;
             setActiveGenerationId(genId);
           },
           onStatus: (_status, message) => {
@@ -205,38 +213,86 @@ export function ChatArea() {
         setError(msg);
       }
     } finally {
+      if (stopFallbackTimerRef.current) {
+        clearTimeout(stopFallbackTimerRef.current);
+        stopFallbackTimerRef.current = null;
+      }
       setIsGenerating(false);
+      setIsStopping(false);
       setGenerationStatus(null);
       setActiveGenerationId(null);
+      setActiveAsstMsgId(null);
       abortControllerRef.current = null;
       activeAsstMsgIdRef.current = null;
+      activeGenerationIdRef.current = null;
     }
   };
 
-  // Stop Generation handler
-  const handleStopGenerating = () => {
+  // Stop Generation handler — coordinates with server cancellation RPC to avoid
+  // overwriting a generation that already finalized (e.g. completed) on the server.
+  const handleStopGenerating = async () => {
+    if (isStopping) return;
+    const genId = activeGenerationIdRef.current || activeGenerationId;
     const stoppingMsgId = activeAsstMsgIdRef.current;
-    if (stoppingMsgId) {
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === stoppingMsgId && !m.generation_status
-            ? { ...m, generation_status: "interrupted" }
-            : m
-        )
-      );
-      activeAsstMsgIdRef.current = null;
-    }
-    if (activeGenerationId && conversationId && token) {
-      apiClient.cancelChatGeneration(conversationId, activeGenerationId, token).catch((err) => {
-        console.warn("Failed to request generation cancellation on server", err);
-      });
-    }
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
+
+    const markLocallyInterruptedAndAbort = () => {
+      if (stoppingMsgId) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === stoppingMsgId && !m.generation_status
+              ? { ...m, generation_status: "interrupted" }
+              : m
+          )
+        );
+        activeAsstMsgIdRef.current = null;
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
       setIsGenerating(false);
+      setIsStopping(false);
       setGenerationStatus(null);
       setActiveGenerationId(null);
-      abortControllerRef.current = null;
+      setActiveAsstMsgId(null);
+      activeGenerationIdRef.current = null;
+    };
+
+    if (!genId || !conversationId || !token) {
+      markLocallyInterruptedAndAbort();
+      return;
+    }
+
+    setIsStopping(true);
+    setGenerationStatus("Stopping generation...");
+    try {
+      const result = await apiClient.cancelChatGeneration(conversationId, genId, token);
+      if (result.status === "cancel_requested") {
+        // Keep the SSE stream open briefly so the worker's authoritative terminal
+        // event (interrupted or completed) updates the message cleanly.
+        if (stopFallbackTimerRef.current) {
+          clearTimeout(stopFallbackTimerRef.current);
+        }
+        stopFallbackTimerRef.current = setTimeout(() => {
+          stopFallbackTimerRef.current = null;
+          if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+          }
+          void fetchMessages();
+        }, 8000);
+        return;
+      }
+
+      // Server already finalized (e.g., cancelled before start OR completed right before Stop).
+      // Abort stream if still open and reload canonical persisted messages from server.
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      await fetchMessages();
+    } catch (err) {
+      console.warn("Failed to request generation cancellation on server", err);
+      markLocallyInterruptedAndAbort();
     }
   };
 
@@ -347,7 +403,8 @@ export function ChatArea() {
             <div className="max-w-3xl mx-auto space-y-4">
               {messages.map((msg) => {
                 const isUser = msg.role === "user";
-                const isStreamingThis = isGenerating && msg.role === "assistant" && !msg.content;
+                const isStreamingThis =
+                  isGenerating && msg.role === "assistant" && msg.id === activeAsstMsgId && !msg.content;
 
                 return (
                   <div
@@ -705,11 +762,12 @@ export function ChatArea() {
               {isGenerating && (
                 <button
                   type="button"
+                  disabled={isStopping}
                   onClick={handleStopGenerating}
-                  className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 text-[11px] font-medium text-rose-600 dark:text-rose-400 transition-all active:scale-95"
+                  className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 text-[11px] font-medium text-rose-600 dark:text-rose-400 transition-all active:scale-95 disabled:opacity-50"
                 >
                   <Square className="w-2.5 h-2.5 fill-current" />
-                  <span>Stop Generating</span>
+                  <span>{isStopping ? "Stopping..." : "Stop Generating"}</span>
                 </button>
               )}
             </div>

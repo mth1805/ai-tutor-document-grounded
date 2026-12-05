@@ -17,8 +17,10 @@ Design constraints
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
+import os
 import uuid
 from typing import Any, Callable
 
@@ -32,6 +34,8 @@ logger = logging.getLogger(__name__)
 MAX_DISPATCH_ATTEMPTS = 5
 DEFAULT_MODAL_APP_NAME = "ai-tutor-api"
 DEFAULT_MODAL_FUNCTION_NAME = "process_chat_generation"
+# Must stay strictly shorter than the 30s dispatch lease in claim_chat_generation_dispatch.
+DEFAULT_SPAWN_TIMEOUT_SECONDS = 20.0
 
 
 class ChatGenerationDispatcher:
@@ -44,12 +48,20 @@ class ChatGenerationDispatcher:
         modal_spawner: Callable[[str, str], Any] | None = None,
         modal_app_name: str = DEFAULT_MODAL_APP_NAME,
         modal_function_name: str = DEFAULT_MODAL_FUNCTION_NAME,
+        modal_environment: str | None = None,
+        spawn_timeout_seconds: float = DEFAULT_SPAWN_TIMEOUT_SECONDS,
         max_attempts: int = MAX_DISPATCH_ATTEMPTS,
     ) -> None:
         self._session_factory = session_factory
         self._modal_spawner = modal_spawner
         self._modal_app_name = modal_app_name
         self._modal_function_name = modal_function_name
+        env_override = os.getenv("MODAL_CHAT_GENERATION_ENVIRONMENT", "").strip() or None
+        self._modal_environment = (
+            modal_environment.strip() if isinstance(modal_environment, str) and modal_environment.strip()
+            else env_override
+        )
+        self._spawn_timeout_seconds = max(1.0, float(spawn_timeout_seconds))
         self._max_attempts = max_attempts
 
     def _get_spawner(self) -> Callable[[str, str], Any]:
@@ -57,11 +69,22 @@ class ChatGenerationDispatcher:
             return self._modal_spawner
         import modal  # noqa: PLC0415
 
-        modal_fn = modal.Function.from_name(
-            self._modal_app_name,
-            self._modal_function_name,
-        )
-        return modal_fn.spawn
+        if self._modal_environment is not None:
+            modal_fn = modal.Function.from_name(
+                self._modal_app_name,
+                self._modal_function_name,
+                environment_name=self._modal_environment,
+            )
+        else:
+            modal_fn = modal.Function.from_name(
+                self._modal_app_name,
+                self._modal_function_name,
+            )
+        spawn = modal_fn.spawn
+        aio_spawn = getattr(spawn, "aio", None)
+        if callable(aio_spawn) and inspect.iscoroutinefunction(aio_spawn):
+            return aio_spawn
+        return spawn
 
     async def dispatch(self, generation_id: uuid.UUID) -> bool:
         """Claim dispatch authority and spawn the Modal worker.
@@ -102,13 +125,25 @@ class ChatGenerationDispatcher:
             spawner = self._get_spawner()
             call = spawner(str(generation_id), str(dispatch_token))
             if inspect.isawaitable(call):
-                call = await call
+                call = await asyncio.wait_for(call, timeout=self._spawn_timeout_seconds)
             modal_call_id = getattr(call, "object_id", str(call))
             logger.info(
                 "chat_generation_modal_spawned generation_id=%s modal_call_id=%s",
                 generation_id,
                 modal_call_id,
             )
+        except TimeoutError:
+            logger.warning(
+                "chat_generation_modal_spawn_timeout generation_id=%s timeout_seconds=%.1f",
+                generation_id,
+                self._spawn_timeout_seconds,
+            )
+            await self._fail_dispatch(
+                generation_id,
+                dispatch_token,
+                f"Modal worker spawn timed out after {self._spawn_timeout_seconds:.1f}s",
+            )
+            return False
         except Exception as exc:
             logger.warning(
                 "chat_generation_modal_spawn_failed generation_id=%s category=%s",

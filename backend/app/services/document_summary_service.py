@@ -16,6 +16,11 @@ from app.llm import BaseLLMProvider
 from app.models.chunk import DocumentChunk
 from app.models.document import Document
 from app.rag.prompt_builder import PromptBuilder, SourceEvidence, sanitize_prompt_section_content
+from app.services.chat_generation_continuation import (
+    MIN_PROGRESS_CHARS_ON_CONTINUED_TRUNCATION,
+    build_continuation_prompt,
+    merge_continuation_segment,
+)
 from app.services.ingestion.chunker import StructureAwareChunker
 from app.services.ingestion_service import IngestionService
 
@@ -181,7 +186,7 @@ class DocumentSummaryService:
         if await run_in_threadpool(cls._prompt_token_count, final_prompt, system_instruction) > input_budget:
             raise DocumentSummaryError("Summary notes exceed the configured model input budget.")
         raw_content = await cls._generate(
-            provider, final_prompt, system_instruction, settings.LLM_MAX_OUTPUT_TOKENS,
+            provider, final_prompt, system_instruction, plan.final_output_tokens,
             document_id=document.id, mode="reduce", stage_name="reduce_final",
             group_index=1, group_count=len(segments), reduction_level=reduction_level,
         )
@@ -543,6 +548,11 @@ class DocumentSummaryService:
         return ", ".join(ranges)
 
     @staticmethod
+    def _sum_optional_ints(values: Sequence[int | None]) -> int | None:
+        valid = [v for v in values if type(v) is int and v >= 0]
+        return sum(valid) if valid else None
+
+    @staticmethod
     async def _generate(
         provider: BaseLLMProvider, prompt: str, system_instruction: str, max_output_tokens: int,
         *, document_id: uuid.UUID, mode: str, stage_name: str,
@@ -567,44 +577,134 @@ class DocumentSummaryService:
             "estimated_input_tokens": estimated_input_tokens,
             "max_output_tokens": max_output_tokens,
         }
-        response_received = False
         try:
             response = await provider.generate_with_metadata(
                 prompt=prompt,
                 system_instruction=system_instruction,
                 max_output_tokens=max_output_tokens,
             )
-            response_received = True
         except Exception as exc:
             details = getattr(exc, "details", None)
             retryable = details.get("retryable") if isinstance(details, dict) else None
             logger.error(
                 "document_summary_generation_failed %s",
                 json.dumps({**diagnostic, "response_received": False,
+                            "continuation_attempts": 0,
                             "duration_ms": round((perf_counter() - started) * 1000, 2),
                             "exception_category": type(exc).__name__, "retryable": retryable}),
             )
-            raise DocumentSummaryError("Document summary generation failed; no partial summary was returned.") from exc
+            raise DocumentSummaryError(
+                f"Document summary generation failed at stage '{stage_name}'; no partial summary was returned."
+            ) from exc
+
+        accepted_responses = [response]
+        accumulated_text = response.text or ""
+        final_response = response
+        completed = bool(response.completed)
+        continuation_attempts = 0
+        continuation_exhausted = False
+        continuation_stop_reason: str | None = None
+        max_continuations = max(0, int(settings.LLM_MAX_CONTINUATION_ATTEMPTS))
+        tail_chars = max(500, int(settings.LLM_CONTINUATION_TAIL_CHARS))
+
+        if (
+            not completed
+            and (response.finish_reason or "").upper() == "MAX_TOKENS"
+            and accumulated_text.strip()
+            and max_continuations > 0
+        ):
+            for attempt in range(1, max_continuations + 1):
+                continuation_prompt = build_continuation_prompt(
+                    prompt,
+                    accumulated_text,
+                    attempt=attempt,
+                    max_attempts=max_continuations,
+                    max_tail_chars=tail_chars,
+                )
+                continuation_attempts += 1
+                try:
+                    cont_response = await provider.generate_with_metadata(
+                        prompt=continuation_prompt,
+                        system_instruction=system_instruction,
+                        max_output_tokens=max_output_tokens,
+                    )
+                except Exception as exc:
+                    details = getattr(exc, "details", None)
+                    retryable = details.get("retryable") if isinstance(details, dict) else None
+                    logger.error(
+                        "document_summary_generation_failed %s",
+                        json.dumps({**diagnostic, "response_received": True,
+                                    "continuation_attempts": continuation_attempts,
+                                    "continuation_stop_reason": "provider_error",
+                                    "duration_ms": round((perf_counter() - started) * 1000, 2),
+                                    "exception_category": type(exc).__name__, "retryable": retryable}),
+                    )
+                    raise DocumentSummaryError(
+                        f"Document summary generation failed during continuation at stage '{stage_name}'; no partial summary was returned."
+                    ) from exc
+
+                cont_reason = (cont_response.finish_reason or "").upper()
+                if not cont_response.completed and cont_reason != "MAX_TOKENS":
+                    final_response = cont_response
+                    continuation_stop_reason = "non_continuable_finish"
+                    break
+
+                merged = merge_continuation_segment(accumulated_text, cont_response.text or "")
+                if not merged.is_valid_progress:
+                    continuation_stop_reason = f"invalid_{merged.reject_reason or 'empty'}"
+                    break
+
+                accumulated_text = merged.merged_text
+                accepted_responses.append(cont_response)
+                final_response = cont_response
+
+                if cont_response.completed:
+                    completed = True
+                    break
+
+                if len(merged.appended_text.strip()) < MIN_PROGRESS_CHARS_ON_CONTINUED_TRUNCATION:
+                    continuation_stop_reason = "minimal_progress"
+                    break
+
+                if attempt >= max_continuations:
+                    continuation_exhausted = True
+                    continuation_stop_reason = "max_attempts"
+                    break
+
         elapsed_ms = round((perf_counter() - started) * 1000, 2)
         response_metadata = {
             **diagnostic,
-            "candidate_count": response.candidate_count,
-            "finish_reason": response.finish_reason,
-            "completed": response.completed,
-            "actual_input_tokens": response.input_tokens,
-            "actual_output_tokens": response.output_tokens,
-            "actual_total_tokens": response.total_tokens,
+            "candidate_count": final_response.candidate_count,
+            "finish_reason": final_response.finish_reason,
+            "completed": completed,
+            "continuation_attempts": continuation_attempts,
+            "actual_input_tokens": DocumentSummaryService._sum_optional_ints(
+                [r.input_tokens for r in accepted_responses]
+            ),
+            "actual_output_tokens": DocumentSummaryService._sum_optional_ints(
+                [r.output_tokens for r in accepted_responses]
+            ),
+            "actual_total_tokens": DocumentSummaryService._sum_optional_ints(
+                [r.total_tokens for r in accepted_responses]
+            ),
             "duration_ms": elapsed_ms,
-            "response_received": response_received,
+            "response_received": True,
         }
-        if not response.completed:
+        if continuation_exhausted:
+            response_metadata["continuation_exhausted"] = True
+        if continuation_stop_reason is not None:
+            response_metadata["continuation_stop_reason"] = continuation_stop_reason
+
+        if not completed:
             logger.warning("document_summary_generation_incomplete %s", json.dumps(response_metadata))
             raise DocumentSummaryError(
-                "Document summary generation was incomplete; no partial summary was returned."
+                f"Document summary generation was incomplete at stage '{stage_name}'; no partial summary was returned."
             )
-        text = (response.text or "").strip()
+        text = accumulated_text.strip()
         if not text:
             logger.warning("document_summary_generation_empty %s", json.dumps(response_metadata))
-            raise DocumentSummaryError("Document summary generation returned no content; no partial summary was returned.")
+            raise DocumentSummaryError(
+                f"Document summary generation returned no content at stage '{stage_name}'; no partial summary was returned."
+            )
         logger.info("document_summary_generation_completed %s", json.dumps(response_metadata))
         return text

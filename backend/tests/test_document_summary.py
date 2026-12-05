@@ -503,10 +503,17 @@ def test_incomplete_generation_at_required_stage_never_streams_partial_summary(
         json={"content": "Summarize the entire document", "document_id": str(document.id)},
     )
     assert response.status_code == 200
-    assert len(provider.prompts) == (1 if failed_stage == "map" else 4)
+    # Both map and final_reduction attempt bounded continuation on MAX_TOKENS and
+    # stop immediately when no new progress is made:
+    # - map: 1 initial map_1 + 1 continuation attempt = 2 (never advances to map_2/map_3)
+    # - final_reduction: 3 map + 1 reduce_final + 1 continuation attempt = 5
+    assert len(provider.prompts) == (2 if failed_stage == "map" else 5)
     events = parse_events(response.text)
     assert any(name == "accepted" for name, _ in events)
     incomplete = next(data for name, data in events if name == "incomplete")
+    assert incomplete["generation_metadata"]["failed_stage"] == (
+        "map_1" if failed_stage == "map" else "reduce_final"
+    )
     assert not any(name == "completed" for name, _ in events)
     assert incomplete["status"] == "incomplete"
     assert incomplete["generation_status"] == "incomplete"
@@ -573,7 +580,7 @@ def test_summary_failure_logs_stage_and_safe_generation_metadata(monkeypatch, ca
 
             async def generate_with_metadata(self, prompt, system_instruction=None, **kwargs):
                 text = await self.generate(prompt, system_instruction, **kwargs)
-                complete = self.flags.pop(0)
+                complete = self.flags.pop(0) if self.flags else False
                 return GenerationResult(text=text, completed=complete,
                                         finish_reason="STOP" if complete else "MAX_TOKENS",
                                         candidate_count=1, input_tokens=1200,
@@ -581,7 +588,7 @@ def test_summary_failure_logs_stage_and_safe_generation_metadata(monkeypatch, ca
 
             async def generate_events(self, prompt, system_instruction=None, **kwargs):
                 text = await self.generate(prompt, system_instruction, **kwargs)
-                complete = self.flags.pop(0)
+                complete = self.flags.pop(0) if self.flags else False
                 if text:
                     yield TextDelta(text=text)
                 yield GenerationTerminal(
@@ -768,8 +775,11 @@ def test_direct_summary_max_tokens_retains_safe_partial_output_and_persists_cons
         page_starts=[4],
     )
     provider = MetadataSummaryProvider(
-        completion_flags=[False],
-        responses=["Mitosis produces two identical daughter cells [Source 1], starting with proph"],
+        completion_flags=[False, False],
+        responses=[
+            "Mitosis produces two identical daughter cells [Source 1], starting with proph",
+            "",
+        ],
         usage=GenerationUsage(input_tokens=310, output_tokens=2048, total_tokens=2358),
     )
     set_llm_provider(provider)
@@ -808,6 +818,41 @@ def test_direct_summary_max_tokens_retains_safe_partial_output_and_persists_cons
     assert assistant["generation_metadata"] == incomplete["generation_metadata"]
 
 
+def test_direct_summary_max_tokens_completes_via_bounded_continuation():
+    """Direct whole-document summary hitting MAX_TOKENS completes cleanly via bounded continuation."""
+    workspace_id, conversation_id = create_conversation()
+    document = add_document(
+        workspace_id, "DirectContinue.pdf", ["Mitosis divides one cell into two identical daughter cells through prophase and metaphase."],
+        page_starts=[4],
+    )
+    provider = MetadataSummaryProvider(
+        completion_flags=[False, True],
+        responses=[
+            "Mitosis produces two identical daughter cells [Source 1], starting with proph",
+            "ase and continuing through metaphase.",
+        ],
+        usage=GenerationUsage(input_tokens=310, output_tokens=1024, total_tokens=1334),
+    )
+    set_llm_provider(provider)
+    response = client.post(
+        f"/api/v1/conversations/{conversation_id}/chat", headers=HEADERS,
+        json={"content": "Summarize the entire document", "document_id": str(document.id)},
+    )
+    assert response.status_code == 200
+    events = parse_events(response.text)
+    completed = next(data for name, data in events if name == "completed")
+    assert not any(name == "incomplete" for name, _ in events)
+    assert completed["content"] == (
+        "Mitosis produces two identical daughter cells [Doc: DirectContinue.pdf, p. 4], "
+        "starting with prophase and continuing through metaphase."
+    )
+    assert [c["page_start"] for c in completed["citations"]] == [4]
+    assert completed["summary"]["generation_complete"] is True
+    assert completed["summary"]["summary_returned"] is True
+    assert completed["generation_metadata"]["continuation_attempts"] == 1
+    assert completed["generation_metadata"]["finish_reason"] == "STOP"
+
+
 def test_intermediate_reduce_max_tokens_never_persists_intermediate_notes_as_final_summary(monkeypatch):
     """Map/reduce intermediate MAX_TOKENS never leaks intermediate notes into DB or SSE."""
     monkeypatch.setattr(settings, "DOCUMENT_SUMMARY_INPUT_TOKEN_BUDGET", 4000)
@@ -825,7 +870,7 @@ def test_intermediate_reduce_max_tokens_never_persists_intermediate_notes_as_fin
 
         async def generate_events(self, prompt, system_instruction=None, **kwargs):
             text = await self.generate(prompt, system_instruction, **kwargs)
-            complete = self.flags.pop(0)
+            complete = self.flags.pop(0) if self.flags else False
             if text:
                 yield TextDelta(text=text)
             yield GenerationTerminal(
