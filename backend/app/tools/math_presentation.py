@@ -65,7 +65,15 @@ def guidance_steps(result: MathSolverResult, query: str = "") -> list[str]:
     return steps[result.problem_type]
 
 
-async def generate_guidance(provider, assembled, result, chat_mode: ChatMode, query: str = "") -> str:
+async def generate_guidance(
+    provider,
+    assembled,
+    result,
+    chat_mode: ChatMode,
+    query: str = "",
+    *,
+    max_output_tokens: int | None = None,
+) -> str:
     """The LLM chooses vetted next steps; arbitrary generated prose never leaks roots.
 
     It sees the complete internal result but returns only indices. Invalid output
@@ -74,11 +82,13 @@ async def generate_guidance(provider, assembled, result, chat_mode: ChatMode, qu
     steps = guidance_steps(result, query)
     count = 1 if chat_mode == ChatMode.LIGHT_GUIDANCE else len(steps)
     indices = list(range(count))
+    gen_kwargs = {"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}
     try:
         selection_result = await provider.generate_with_metadata(
             prompt=assembled.prompt + "\n<VETTED_HINTS>\n" + json.dumps(steps) +
                    '\n</VETTED_HINTS>\nReturn only JSON {"hint_indices": [0, ...]}. Select conceptual next steps; never output a final answer.',
             system_instruction=assembled.system_instruction,
+            **gen_kwargs,
         )
         if not selection_result.completed or selection_result.finish_reason != "STOP":
             raise ValueError("Hint selection did not finish normally")

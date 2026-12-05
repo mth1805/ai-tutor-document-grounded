@@ -49,7 +49,10 @@ export function ChatArea() {
 
   const [inputValue, setInputValue] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
   const [generationStatus, setGenerationStatus] = useState<string | null>(null);
+  const [activeGenerationId, setActiveGenerationId] = useState<string | null>(null);
+  const [activeAsstMsgId, setActiveAsstMsgId] = useState<string | null>(null);
   const [isCreatingConv, setIsCreatingConv] = useState(false);
 
   // Pedagogical Chat Mode
@@ -57,6 +60,9 @@ export function ChatArea() {
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const activeAsstMsgIdRef = useRef<string | null>(null);
+  const activeGenerationIdRef = useRef<string | null>(null);
+  const stopFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -116,6 +122,10 @@ export function ChatArea() {
 
     // 2. Optimistic Assistant Message placeholder
     const tempAsstMsgId = `temp-asst-${Date.now()}`;
+    activeAsstMsgIdRef.current = tempAsstMsgId;
+    setActiveAsstMsgId(tempAsstMsgId);
+    activeGenerationIdRef.current = null;
+    setIsStopping(false);
     const asstMsg: Message = {
       id: tempAsstMsgId,
       conversation_id: conversationId,
@@ -145,6 +155,10 @@ export function ChatArea() {
         },
         token,
         {
+          onGenerationId: (genId) => {
+            activeGenerationIdRef.current = genId;
+            setActiveGenerationId(genId);
+          },
           onStatus: (_status, message) => {
             setGenerationStatus(message || "Analyzing documents...");
           },
@@ -163,14 +177,14 @@ export function ChatArea() {
               prev.map((m) =>
                 m.id === tempAsstMsgId
                   ? {
-                      ...m,
-                      id: payload.message_id || m.id,
-                      content: payload.content || accumulatedContent,
-                      citations: payload.citations || [],
-                      web_sources: payload.web_sources || [],
-                      generation_status: payload.generation_status || "unverified",
-                      generation_metadata: payload.generation_metadata || null,
-                    }
+                    ...m,
+                    id: payload.message_id || m.id,
+                    content: payload.content || accumulatedContent,
+                    citations: payload.citations || [],
+                    web_sources: payload.web_sources || [],
+                    generation_status: payload.generation_status || "unverified",
+                    generation_metadata: payload.generation_metadata || null,
+                  }
                   : m
               )
             );
@@ -181,12 +195,12 @@ export function ChatArea() {
             const status: GenerationStatus = terminal?.generation_status || "interrupted";
             setMessages((prev) => prev.map((m) => m.id === tempAsstMsgId
               ? {
-                  ...m,
-                  id: terminal?.message_id || m.id,
-                  content: terminal?.content ?? accumulatedContent,
-                  generation_status: status,
-                  generation_metadata: terminal?.generation_metadata || null,
-                }
+                ...m,
+                id: terminal?.message_id || m.id,
+                content: terminal?.content ?? accumulatedContent,
+                generation_status: status,
+                generation_metadata: terminal?.generation_metadata || null,
+              }
               : m));
             setGenerationStatus(null);
           },
@@ -199,19 +213,86 @@ export function ChatArea() {
         setError(msg);
       }
     } finally {
+      if (stopFallbackTimerRef.current) {
+        clearTimeout(stopFallbackTimerRef.current);
+        stopFallbackTimerRef.current = null;
+      }
       setIsGenerating(false);
+      setIsStopping(false);
       setGenerationStatus(null);
+      setActiveGenerationId(null);
+      setActiveAsstMsgId(null);
       abortControllerRef.current = null;
+      activeAsstMsgIdRef.current = null;
+      activeGenerationIdRef.current = null;
     }
   };
 
-  // Stop Generation handler
-  const handleStopGenerating = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
+  // Stop Generation handler — coordinates with server cancellation RPC to avoid
+  // overwriting a generation that already finalized (e.g. completed) on the server.
+  const handleStopGenerating = async () => {
+    if (isStopping) return;
+    const genId = activeGenerationIdRef.current || activeGenerationId;
+    const stoppingMsgId = activeAsstMsgIdRef.current;
+
+    const markLocallyInterruptedAndAbort = () => {
+      if (stoppingMsgId) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === stoppingMsgId && !m.generation_status
+              ? { ...m, generation_status: "interrupted" }
+              : m
+          )
+        );
+        activeAsstMsgIdRef.current = null;
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
       setIsGenerating(false);
+      setIsStopping(false);
       setGenerationStatus(null);
-      abortControllerRef.current = null;
+      setActiveGenerationId(null);
+      setActiveAsstMsgId(null);
+      activeGenerationIdRef.current = null;
+    };
+
+    if (!genId || !conversationId || !token) {
+      markLocallyInterruptedAndAbort();
+      return;
+    }
+
+    setIsStopping(true);
+    setGenerationStatus("Stopping generation...");
+    try {
+      const result = await apiClient.cancelChatGeneration(conversationId, genId, token);
+      if (result.status === "cancel_requested") {
+        // Keep the SSE stream open briefly so the worker's authoritative terminal
+        // event (interrupted or completed) updates the message cleanly.
+        if (stopFallbackTimerRef.current) {
+          clearTimeout(stopFallbackTimerRef.current);
+        }
+        stopFallbackTimerRef.current = setTimeout(() => {
+          stopFallbackTimerRef.current = null;
+          if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+          }
+          void fetchMessages();
+        }, 8000);
+        return;
+      }
+
+      // Server already finalized (e.g., cancelled before start OR completed right before Stop).
+      // Abort stream if still open and reload canonical persisted messages from server.
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      await fetchMessages();
+    } catch (err) {
+      console.warn("Failed to request generation cancellation on server", err);
+      markLocallyInterruptedAndAbort();
     }
   };
 
@@ -322,22 +403,21 @@ export function ChatArea() {
             <div className="max-w-3xl mx-auto space-y-4">
               {messages.map((msg) => {
                 const isUser = msg.role === "user";
-                const isStreamingThis = isGenerating && msg.role === "assistant" && !msg.content;
+                const isStreamingThis =
+                  isGenerating && msg.role === "assistant" && msg.id === activeAsstMsgId && !msg.content;
 
                 return (
                   <div
                     key={msg.id}
-                    className={`flex items-start space-x-3 ${
-                      isUser ? "flex-row-reverse space-x-reverse" : "flex-row"
-                    }`}
+                    className={`flex items-start space-x-3 ${isUser ? "flex-row-reverse space-x-reverse" : "flex-row"
+                      }`}
                   >
                     {/* Avatar */}
                     <div
-                      className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 shadow-sm ${
-                        isUser
+                      className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 shadow-sm ${isUser
                           ? "bg-brand-600 text-white"
                           : "bg-gradient-to-tr from-indigo-600 to-brand-500 text-white"
-                      }`}
+                        }`}
                     >
                       {isUser ? (
                         <User className="w-4 h-4" />
@@ -348,11 +428,10 @@ export function ChatArea() {
 
                     {/* Message Bubble */}
                     <div
-                      className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-3 text-xs leading-relaxed shadow-sm ${
-                        isUser
+                      className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-3 text-xs leading-relaxed shadow-sm ${isUser
                           ? "bg-brand-50 dark:bg-brand-600/20 text-brand-950 dark:text-slate-100 border border-brand-200 dark:border-brand-500/30 rounded-tr-none"
                           : "bg-white dark:bg-slate-950/80 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-tl-none"
-                      }`}
+                        }`}
                     >
                       <div className="flex items-center justify-between space-x-3 mb-1 text-[10px] text-slate-500 dark:text-slate-400">
                         <span className="font-semibold uppercase tracking-wider">
@@ -387,11 +466,10 @@ export function ChatArea() {
                       {!isUser && msg.generation_status && msg.generation_status !== "completed" && (
                         <div
                           role="status"
-                          className={`mt-2 pt-2 border-t text-[11px] ${
-                            msg.generation_status === "blocked" || msg.generation_status === "failed"
+                          className={`mt-2 pt-2 border-t text-[11px] ${msg.generation_status === "blocked" || msg.generation_status === "failed"
                               ? "border-rose-200 text-rose-700 dark:border-rose-900/60 dark:text-rose-300"
                               : "border-amber-200 text-amber-700 dark:border-amber-900/60 dark:text-amber-300"
-                          }`}
+                            }`}
                         >
                           {msg.generation_status === "incomplete" && "This answer is incomplete."}
                           {msg.generation_status === "interrupted" && "Generation was interrupted. This answer may be incomplete."}
@@ -411,7 +489,10 @@ export function ChatArea() {
                         const bottomCitations = deduplicated.filter(
                           (c) => !inlineCitationKeys.has(getCitationKey(c))
                         );
-                        const webSources: WebCitation[] = msg.web_sources || [];
+                        const webSources: WebCitation[] =
+                          msg.web_sources && msg.web_sources.length > 0
+                            ? msg.web_sources
+                            : msg.generation_metadata?.web_sources || [];
 
                         if (bottomCitations.length === 0 && webSources.length === 0) return null;
 
@@ -656,11 +737,10 @@ export function ChatArea() {
                           type="button"
                           disabled={isGenerating}
                           onClick={() => setChatMode(mode)}
-                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-all ${
-                            isActive
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-all ${isActive
                               ? "bg-white dark:bg-slate-800 text-brand-600 dark:text-brand-300 shadow-sm"
                               : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
-                          } disabled:opacity-50`}
+                            } disabled:opacity-50`}
                         >
                           {mode === "Light Guidance" && (
                             <Lightbulb className="w-3 h-3 inline mr-1 text-amber-500" />
@@ -682,11 +762,12 @@ export function ChatArea() {
               {isGenerating && (
                 <button
                   type="button"
+                  disabled={isStopping}
                   onClick={handleStopGenerating}
-                  className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 text-[11px] font-medium text-rose-600 dark:text-rose-400 transition-all active:scale-95"
+                  className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 text-[11px] font-medium text-rose-600 dark:text-rose-400 transition-all active:scale-95 disabled:opacity-50"
                 >
                   <Square className="w-2.5 h-2.5 fill-current" />
-                  <span>Stop Generating</span>
+                  <span>{isStopping ? "Stopping..." : "Stop Generating"}</span>
                 </button>
               )}
             </div>

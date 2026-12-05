@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.core.config import settings
 from app.llm import MockLLMProvider, set_llm_provider, reset_llm_provider
-from app.llm.base import GenerationResult
+from app.llm.base import GenerationOutcome, GenerationResult, GenerationTerminal, TextDelta
 from app.schemas.math_solver import MathSolverResult, MathTask
 from app.schemas.retrieval import RetrievalResponse, RetrievalTimingMetrics
 from app.services.rag_service import RAGService
@@ -23,6 +23,7 @@ from app.services.ingestion_service import _IN_MEMORY_CHUNKS
 from app.models.document import Document
 from app.models.chunk import DocumentChunk
 from app.services.conversation_service import _IN_MEMORY_CONVERSATIONS, _IN_MEMORY_MESSAGES
+from tests.c2_async_test_harness import install_c2_async_harness
 from tests.test_math_solver import chunk
 
 client = TestClient(app)
@@ -31,6 +32,7 @@ headers = {"Authorization": "Bearer test-token:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa
 
 @pytest.fixture(autouse=True)
 def environment(monkeypatch):
+    install_c2_async_harness(monkeypatch)
     for store in (_IN_MEMORY_WORKSPACES, _IN_MEMORY_CONVERSATIONS, _IN_MEMORY_MESSAGES,
                   _IN_MEMORY_DOCUMENTS, _IN_MEMORY_CHUNKS):
         store.clear()
@@ -151,14 +153,14 @@ def test_hint_modes_cannot_leak_even_with_malicious_llm_output(monkeypatch, mode
                            json={"content": "Solve x^2 - 5x + 6 = 0", "chat_mode": mode})
     assert response.status_code == 200
     emitted = events(response.text)
-    text = "".join(payload["token"] for name, payload in emitted if name == "token")
-    done = next(payload for name, payload in emitted if name == "done")
+    completed = next(payload for name, payload in emitted if name == "completed")
+    text = completed["content"]
     assert "x=2" not in text and "x=3" not in text and "Verified result:" not in text
-    assert "2,3" not in done["content"]
+    assert "2,3" not in text
     assert len(text.split("\n\n")) == count
-    assert done["solver"]["verified"]
+    assert completed["solver"]["verified"]
     assert llm.call_count == 1
-    assert "max_output_tokens" not in llm.last_generate_kwargs
+    assert llm.last_generate_kwargs.get("max_output_tokens") == settings.CHAT_MAX_OUTPUT_TOKENS
     assert '"result":["2","3"]' in llm.last_prompt
     assert "INTERNAL ONLY" in llm.last_system_instruction
     if mode == "Detailed Guidance":
@@ -183,17 +185,49 @@ def test_document_exercise_rag_first_citations_and_full_sse(monkeypatch):
                            json={"content": "Giải bài 7 trong tài liệu", "chat_mode": "Full Solution"})
     assert response.status_code == 200
     emitted = events(response.text)
-    done = next(payload for name, payload in emitted if name == "done")
+    completed = next(payload for name, payload in emitted if name == "completed")
     assert order == ["retrieve", "solve"]
-    assert "x ∈ {2, 3}" in done["content"]
-    assert "[Doc: Exercises.pdf, p. 1]" in done["content"]
-    assert done["citations"][0]["chunk_id"] == str(chunks[0].chunk_id)
-    assert len([1 for name, payload in emitted if name == "token"]) >= 3
+    assert "x ∈ {2, 3}" in completed["content"]
+    assert "[Doc: Exercises.pdf, p. 1]" in completed["content"]
+    assert completed["citations"][0]["chunk_id"] == str(chunks[0].chunk_id)
     assert '"problem_type":"solve_equation"' in llm.last_prompt
     assert "never contradict" in llm.last_system_instruction
-    assert "solver" not in json.dumps(done["citations"])
+    assert "solver" not in json.dumps(completed["citations"])
     history = client.get(f"/api/v1/conversations/{cid}/messages", headers=headers).json()
-    assert history[-1]["citations"] == done["citations"]
+    assert history[-1]["citations"] == completed["citations"]
+
+
+def test_async_full_solution_max_tokens_retains_partial_without_verified_suffix(monkeypatch):
+    """C2 async POST /chat MAX_TOKENS retains partial explanation and omits Verified result suffix."""
+    mock_retrieval(monkeypatch, sufficient=False)
+    local_solver(monkeypatch)
+
+    class TruncatedEventsProvider(MockLLMProvider):
+        async def generate_events(self, prompt, system_instruction=None, **kwargs):
+            yield TextDelta("The calculation begins with the square root.")
+            yield GenerationTerminal(
+                status=GenerationOutcome.INCOMPLETE,
+                finish_reason="MAX_TOKENS",
+                candidate_count=1,
+            )
+
+    set_llm_provider(TruncatedEventsProvider())
+    workspace, cid = conversation()
+    response = client.post(
+        f"/api/v1/conversations/{cid}/chat", headers=headers,
+        json={"content": "Calculate sqrt(16)+2", "chat_mode": "Full Solution", "workspace_id": workspace},
+    )
+    assert response.status_code == 200
+    emitted = events(response.text)
+    assert emitted[-1][0] == "incomplete"
+    terminal = emitted[-1][1]
+    assert terminal["generation_status"] == "incomplete"
+    assert terminal["generation_metadata"]["finish_reason"] == "MAX_TOKENS"
+    assert "The calculation begins" in terminal["content"]
+    assert "Verified result:" not in terminal["content"]
+    history = client.get(f"/api/v1/conversations/{cid}/messages", headers=headers).json()
+    assert history[-1]["generation_status"] == "incomplete"
+    assert "Verified result:" not in history[-1]["content"]
 
 
 def test_normal_rag_bypasses_solver_without_prompt_changes(monkeypatch):

@@ -41,6 +41,7 @@ elif _legacy_ingestion_gpu is not None:
 else:
     INFERENCE_GPU = "T4"
 GPU_FUNCTION_TIMEOUT = int(os.getenv("MODAL_GPU_FUNCTION_TIMEOUT_SECONDS", "90"))
+CHAT_QUEUE_POLL_INTERVAL_SECONDS = int(os.getenv("MODAL_CHAT_QUEUE_POLL_INTERVAL_SECONDS", "15"))
 CPU_REQUIREMENTS = BACKEND / "requirements.lock.txt"
 GPU_REQUIREMENTS = BACKEND / "requirements-gpu.lock.txt"
 
@@ -86,7 +87,7 @@ secrets = [modal.Secret.from_name(os.getenv("MODAL_SECRET_NAME", "ai-tutor-produ
     cpu=float(os.getenv("MODAL_API_CPU", "4")),
     memory=int(os.getenv("MODAL_API_MEMORY_MB", "8192")),
     volumes={"/models": READ_ONLY_MODEL_CACHE_VOLUME},
-    timeout=150,
+    timeout=int(os.getenv("MODAL_API_TIMEOUT_SECONDS", "300")),
     scaledown_window=300,
 )
 @modal.concurrent(max_inputs=MAX_CONCURRENT_INPUTS)
@@ -115,6 +116,26 @@ def poll_ingestion_queue():
     jobs = asyncio.run(claim_jobs(limit=10))
     for job in jobs:
         process_ingestion_job.spawn(job["job_id"], job["claimed_attempt"])
+
+
+@app.function(
+    image=image,
+    secrets=secrets,
+    timeout=60,
+    max_containers=1,
+    schedule=modal.Period(seconds=CHAT_QUEUE_POLL_INTERVAL_SECONDS),
+)
+def poll_chat_generation_queue():
+    """Poll for due queued chat generations and dispatch them to workers."""
+    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+    from app.workers.chat_generation_queue import poll_and_dispatch
+
+    # Preserve SQLAlchemy's pooled asyncpg connections on their owning event loop
+    # across warm scheduled invocations of the poller container.
+    global _chat_poll_runner
+    if "_chat_poll_runner" not in globals():
+        _chat_poll_runner = asyncio.Runner()
+    return _chat_poll_runner.run(poll_and_dispatch(limit=10))
 
 
 @app.function(
@@ -153,6 +174,34 @@ def process_ingestion_job(job_id: str, claimed_attempt: int):
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     return _worker_runner.run(process_claimed_job(uuid.UUID(job_id), int(claimed_attempt)))
+
+
+@app.function(
+    image=image,
+    secrets=secrets,
+    cpu=float(os.getenv("MODAL_CHAT_GENERATION_CPU", "4")),
+    memory=int(os.getenv("MODAL_CHAT_GENERATION_MEMORY_MB", "8192")),
+    volumes={"/models": READ_ONLY_MODEL_CACHE_VOLUME},
+    timeout=1800,
+    scaledown_window=300,
+)
+def process_chat_generation(generation_id: str, dispatch_token: str):
+    """Run a claimed chat generation; the database claim supplies worker authority."""
+    generation_uuid = uuid.UUID(generation_id)
+    dispatch_uuid = uuid.UUID(dispatch_token)
+    os.environ["EMBEDDING_MODEL_CACHE_DIR"] = "/models/huggingface/hub"
+    os.environ["RERANKER_MODEL_CACHE_DIR"] = "/models/huggingface/hub"
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+    from app.services.chat_generation_worker import run_chat_generation
+
+    # Like ingestion, preserve SQLAlchemy's pooled connections on their owning
+    # loop when Modal reuses a warm worker container.
+    global _chat_generation_runner
+    if "_chat_generation_runner" not in globals():
+        _chat_generation_runner = asyncio.Runner()
+    return _chat_generation_runner.run(run_chat_generation(generation_uuid, dispatch_uuid))
 
 
 @app.function(

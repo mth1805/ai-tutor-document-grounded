@@ -85,10 +85,23 @@ export interface GenerationMetadata {
   time_to_first_token_ms?: number;
   error_type?: string;
   error_classification?: string;
+  error_code?: number;
   http_status?: number;
+  web_sources?: WebCitation[];
+}
+
+export function resolveMessageWebSources(
+  message: Pick<Message, "web_sources" | "generation_metadata">
+): WebCitation[] {
+  if (Array.isArray(message.web_sources) && message.web_sources.length > 0) {
+    return message.web_sources;
+  }
+  const persisted = message.generation_metadata?.web_sources;
+  return Array.isArray(persisted) ? persisted : [];
 }
 
 export interface ChatStreamCallbacks {
+  onGenerationId?: (generationId: string) => void;
   onStatus?: (status: string, message?: string) => void;
   onToken?: (token: string) => void;
   onDone?: (payload: {
@@ -757,14 +770,94 @@ export const apiClient = {
 
           try {
             const data = JSON.parse(dataStr);
-            if (eventName === "status") {
+            if (eventName === "accepted") {
+              if (data.generation_id) {
+                callbacks.onGenerationId?.(data.generation_id);
+              }
+              callbacks.onStatus?.("accepted", "Request accepted. Preparing generation...");
+            } else if (eventName === "queued") {
+              callbacks.onStatus?.("queued", "Queued for processing...");
+            } else if (eventName === "dispatching") {
+              callbacks.onStatus?.("dispatching", "Dispatching to worker...");
+            } else if (eventName === "running") {
+              callbacks.onStatus?.("running", "Generating response...");
+            } else if (eventName === "completed") {
+              if (terminalEventReceived) continue;
+              terminalEventReceived = true;
+              const webSources = data.web_sources || [];
+              callbacks.onDone?.({
+                message_id: data.message_id,
+                content: data.content,
+                citations: data.citations || [],
+                web_sources: webSources,
+                has_sufficient_evidence: !(webSources.length > 0 || data.used_web_fallback),
+                used_web_fallback: Boolean(webSources.length > 0 || data.used_web_fallback),
+                solver: data.solver,
+                generation_status: data.generation_status || "completed",
+                generation_metadata: data.generation_metadata || null,
+              });
+            } else if (eventName === "incomplete") {
+              if (terminalEventReceived) continue;
+              terminalEventReceived = true;
+              const webSources = data.web_sources || [];
+              callbacks.onDone?.({
+                message_id: data.message_id,
+                content: data.content,
+                citations: data.citations || [],
+                web_sources: webSources,
+                has_sufficient_evidence: !(webSources.length > 0 || data.used_web_fallback),
+                used_web_fallback: Boolean(webSources.length > 0 || data.used_web_fallback),
+                solver: data.solver,
+                generation_status: "incomplete",
+                generation_metadata: data.generation_metadata || null,
+              });
+            } else if (eventName === "interrupted") {
+              if (terminalEventReceived) continue;
+              terminalEventReceived = true;
+              const webSources = data.web_sources || [];
+              callbacks.onDone?.({
+                message_id: data.message_id,
+                content: data.content,
+                citations: data.citations || [],
+                web_sources: webSources,
+                has_sufficient_evidence: !(webSources.length > 0 || data.used_web_fallback),
+                used_web_fallback: Boolean(webSources.length > 0 || data.used_web_fallback),
+                solver: data.solver,
+                generation_status: "interrupted",
+                generation_metadata: data.generation_metadata || null,
+              });
+            } else if (eventName === "failed") {
+              if (terminalEventReceived) continue;
+              terminalEventReceived = true;
+              if (data.generation_status === "blocked") {
+                callbacks.onDone?.({
+                  message_id: data.message_id,
+                  content: data.content,
+                  citations: data.citations || [],
+                  web_sources: [],
+                  has_sufficient_evidence: false,
+                  used_web_fallback: false,
+                  generation_status: "blocked",
+                  generation_metadata: data.generation_metadata || null,
+                });
+              } else {
+                callbacks.onError?.(data.error || "Generation failed.", {
+                  message_id: data.message_id,
+                  content: data.content,
+                  generation_status: data.generation_status || "failed",
+                  generation_metadata: data.generation_metadata || null,
+                });
+              }
+            } else if (eventName === "status") {
               callbacks.onStatus?.(data.status, data.message);
             } else if (eventName === "token") {
               callbacks.onToken?.(data.token);
             } else if (eventName === "done") {
+              if (terminalEventReceived) continue;
               terminalEventReceived = true;
               callbacks.onDone?.(data);
             } else if (eventName === "error") {
+              if (terminalEventReceived) continue;
               terminalEventReceived = true;
               callbacks.onError?.(data.error, {
                 ...data,
@@ -789,5 +882,20 @@ export const apiClient = {
     } finally {
       reader.releaseLock();
     }
+  },
+
+  /**
+   * Requests cancellation of an in-flight chat generation.
+   */
+  async cancelChatGeneration(
+    conversationId: string,
+    generationId: string,
+    token?: string | null
+  ): Promise<{ generation_id: string; status: string; assistant_message_id?: string | null }> {
+    return request<{ generation_id: string; status: string; assistant_message_id?: string | null }>(
+      `/api/v1/conversations/${conversationId}/chat/${generationId}/cancel`,
+      { method: "POST" },
+      token
+    );
   },
 };

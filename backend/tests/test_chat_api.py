@@ -19,8 +19,15 @@ from app.ml.loader import set_embedding_provider, set_reranker_provider
 from app.ml.mock_provider import MockEmbeddingProvider
 from app.ml.reranker_mock import MockRerankerProvider
 from app.llm import set_llm_provider, reset_llm_provider, MockLLMProvider, LLMProviderError
-from app.llm.base import GenerationResult
-from app.llm.base import BaseLLMProvider
+from app.llm.base import (
+    BaseLLMProvider,
+    GenerationOutcome,
+    GenerationResult,
+    GenerationTerminal,
+    GenerationUsage,
+    TextDelta,
+)
+from tests.c2_async_test_harness import install_c2_async_harness
 
 client = TestClient(app)
 
@@ -31,9 +38,20 @@ HEADERS_A = {"Authorization": f"Bearer test-token:{USER_A_ID}"}
 HEADERS_B = {"Authorization": f"Bearer test-token:{USER_B_ID}"}
 
 
+def _parse_sse_events(body: str) -> list[tuple[str, dict]]:
+    parsed: list[tuple[str, dict]] = []
+    for block in body.strip().split("\n\n"):
+        name = next((line[7:].strip() for line in block.splitlines() if line.startswith("event: ")), None)
+        data = next((line[6:].strip() for line in block.splitlines() if line.startswith("data: ")), None)
+        if name and data:
+            parsed.append((name, json.loads(data)))
+    return parsed
+
+
 @pytest.fixture(autouse=True)
-def setup_test_environment():
-    """Ensure clean test doubles and in-memory stores for every chat test."""
+def setup_test_environment(monkeypatch):
+    """Ensure clean test doubles, C2 async harness, and in-memory stores for every chat test."""
+    install_c2_async_harness(monkeypatch)
     set_embedding_provider(MockEmbeddingProvider())
     set_reranker_provider(MockRerankerProvider())
     set_llm_provider(MockLLMProvider(
@@ -312,31 +330,26 @@ def test_chat_streaming_sse():
     assert res.status_code == 200
     assert "text/event-stream" in res.headers["content-type"]
 
-    body = res.text
-    assert "event: status" in body
-    assert "event: token" in body
-    assert "event: done" in body
+    events = _parse_sse_events(res.text)
+    event_names = [name for name, _ in events]
+    assert event_names[0] == "accepted"
+    assert event_names[-1] == "completed"
+    terminal = events[-1][1]
 
-    # Parse done event payload
-    done_idx = body.find("event: done")
-    data_idx = body.find("data: ", done_idx)
-    data_end = body.find("\n\n", data_idx)
-    done_json = json.loads(body[data_idx + 6:data_end])
-
-    assert done_json["has_sufficient_evidence"] is True
-    assert "[Doc: Genetics.pdf, p. 1]" in done_json["content"]
-    assert len(done_json["citations"]) == 1
-    assert done_json["citations"][0]["document_name"] == "Genetics.pdf"
+    assert terminal["generation_status"] == "completed"
+    assert "[Doc: Genetics.pdf, p. 1]" in terminal["content"]
+    assert len(terminal["citations"]) == 1
+    assert terminal["citations"][0]["document_name"] == "Genetics.pdf"
 
 
 @pytest.mark.parametrize(("generation_status", "finish_reason", "expected_event"), [
-    ("completed", "STOP", "done"),
-    ("incomplete", "MAX_TOKENS", "done"),
-    ("blocked", "SAFETY", "done"),
-    ("blocked", "RECITATION", "done"),
-    ("interrupted", None, "done"),
-    ("unverified", None, "done"),
-    ("failed", None, "error"),
+    ("completed", "STOP", "completed"),
+    ("incomplete", "MAX_TOKENS", "incomplete"),
+    ("blocked", "SAFETY", "failed"),
+    ("blocked", "RECITATION", "failed"),
+    ("interrupted", None, "interrupted"),
+    ("unverified", None, "failed"),
+    ("failed", None, "failed"),
 ])
 def test_chat_generation_outcome_is_validated_persisted_once_and_returned(
     generation_status, finish_reason, expected_event,
@@ -360,18 +373,32 @@ def test_chat_generation_outcome_is_validated_persisted_once_and_returned(
     )]
 
     class OutcomeProvider(MockLLMProvider):
-        async def generate_stream_with_metadata(self, prompt, system_instruction=None, **kwargs):
+        async def generate_events(self, prompt, system_instruction=None, **kwargs):
             self.last_stream_kwargs = dict(kwargs)
             self.call_count += 1
-            return GenerationResult(
-                text="Partial documented explanation [Source 1].",
-                finish_reason=finish_reason,
-                candidate_count=1,
-                input_tokens=15,
-                output_tokens=7,
-                total_tokens=22,
-                generation_status=generation_status,
-            )
+            yield TextDelta("Partial documented explanation [Source 1].")
+            usage = GenerationUsage(input_tokens=15, output_tokens=7, total_tokens=22)
+            if generation_status == "interrupted":
+                yield GenerationTerminal(
+                    status=GenerationOutcome.FAILED,
+                    usage=usage,
+                    error_type="LLMTimeoutError",
+                )
+            else:
+                outcome_map = {
+                    "completed": GenerationOutcome.COMPLETED,
+                    "incomplete": GenerationOutcome.INCOMPLETE,
+                    "blocked": GenerationOutcome.BLOCKED,
+                    "unverified": GenerationOutcome.UNVERIFIED,
+                    "failed": GenerationOutcome.FAILED,
+                }
+                yield GenerationTerminal(
+                    status=outcome_map[generation_status],
+                    finish_reason=finish_reason,
+                    candidate_count=1,
+                    usage=usage,
+                    error_type="LLMProviderError" if generation_status == "failed" else None,
+                )
 
     set_llm_provider(OutcomeProvider())
     response = client.post(
@@ -379,14 +406,13 @@ def test_chat_generation_outcome_is_validated_persisted_once_and_returned(
         json={"content": "Explain the documented fact"},
     )
     assert response.status_code == 200
-    events = []
-    for block in response.text.strip().split("\n\n"):
-        name = next((line[7:] for line in block.splitlines() if line.startswith("event: ")), None)
-        data = next((line[6:] for line in block.splitlines() if line.startswith("data: ")), None)
-        if name and data:
-            events.append((name, json.loads(data)))
-    terminal_name, terminal = next((name, data) for name, data in reversed(events)
-                                   if name in {"done", "error"})
+    events = _parse_sse_events(response.text)
+    terminal_events = [
+        (name, data) for name, data in events
+        if name in {"completed", "incomplete", "interrupted", "failed"}
+    ]
+    assert len(terminal_events) == 1
+    terminal_name, terminal = terminal_events[0]
     assert terminal_name == expected_event
     assert terminal["generation_status"] == generation_status
     history = client.get(f"/api/v1/conversations/{conv_id}/messages", headers=HEADERS_A).json()
@@ -397,12 +423,12 @@ def test_chat_generation_outcome_is_validated_persisted_once_and_returned(
     if finish_reason:
         assert assistant["generation_metadata"]["finish_reason"] == finish_reason
     assert assistant["generation_metadata"]["prompt_token_count"] == 15
-    if generation_status == "blocked":
-        assert "Partial documented explanation" not in assistant["content"]
-        assert assistant["citations"] == []
-    else:
+    if generation_status in {"completed", "incomplete", "interrupted"}:
         assert assistant["citations"][0]["chunk_id"] == str(chunk_id)
         assert "[Doc: Integrity.pdf, p. 4]" in assistant["content"]
+    else:
+        assert "Partial documented explanation" not in assistant["content"]
+        assert assistant["citations"] == []
 
 
 def test_legacy_stream_exhaustion_is_unverified_and_persisted_not_completed():
@@ -425,14 +451,16 @@ def test_legacy_stream_exhaustion_is_unverified_and_persisted_not_completed():
         token_count=8, embedding=MockEmbeddingProvider().encode_batch([content])[0],
         created_at=datetime.now(timezone.utc),
     )]
-    class LegacyProvider(BaseLLMProvider):
-        async def generate(self, prompt, system_instruction=None, **kwargs):
-            return "legacy output"
 
+    class LegacyStreamProvider(MockLLMProvider):
         async def generate_stream(self, prompt, system_instruction=None, **kwargs):
             yield "legacy output"
 
-    set_llm_provider(LegacyProvider())
+        async def generate_events(self, prompt, system_instruction=None, **kwargs):
+            async for event in BaseLLMProvider.generate_events(self, prompt, system_instruction=system_instruction, **kwargs):
+                yield event
+
+    set_llm_provider(LegacyStreamProvider())
     response = client.post(
         f"/api/v1/conversations/{conv_id}/chat", headers=HEADERS_A,
         json={"content": "legacy stream fact"},
@@ -470,24 +498,16 @@ def test_document_stream_hides_split_internal_heading_and_matches_done_content()
         json={"content": "DNA double helix adenine thymine", "chat_mode": "Full Solution"},
     )
     assert response.status_code == 200
-    events = []
-    for block in response.text.strip().split("\n\n"):
-        event_name = next((line[7:] for line in block.splitlines() if line.startswith("event: ")), None)
-        data_line = next((line[6:] for line in block.splitlines() if line.startswith("data: ")), None)
-        if event_name and data_line:
-            events.append((event_name, json.loads(data_line)))
-    tokens = [data["token"] for name, data in events if name == "token"]
-    done = next(data for name, data in events if name == "done")
+    events = _parse_sse_events(response.text)
+    completed = next(data for name, data in events if name == "completed")
 
-    assert len(tokens) >= 2
-    assert "PEDAGOGICAL MODE" not in "".join(tokens)
-    assert "".join(tokens) == done["content"]
-    assert done["content"] == "I couldn't produce a safe response to that request. Please try again."
-    assert done["citations"] == []
+    assert "PEDAGOGICAL MODE" not in response.text
+    assert completed["content"] == "I couldn't produce a safe response to that request. Please try again."
+    assert completed["citations"] == []
 
 
 def test_chat_llm_provider_error_handling():
-    """Verify provider error during streaming yields event: error gracefully."""
+    """Verify provider error during C2 generation yields event: failed gracefully without leaking details."""
     ws_id, conv_id = create_user_workspace_and_conversation(HEADERS_A)
     ws_uuid = uuid.UUID(ws_id)
     u_uuid = uuid.UUID(USER_A_ID)
@@ -535,7 +555,8 @@ def test_chat_llm_provider_error_handling():
         json={"content": "quantum computing algorithms"},
     )
     assert res.status_code == 200
-    body = res.text
-    assert "event: error" in body
-    assert "Response generation failed. Please try again." in body
-    assert "Upstream service unavailable" not in body
+    events = _parse_sse_events(res.text)
+    assert events[-1][0] == "failed"
+    assert events[-1][1]["generation_status"] == "failed"
+    assert "could not be generated" in events[-1][1]["content"]
+    assert "Upstream service unavailable" not in res.text

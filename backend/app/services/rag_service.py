@@ -577,6 +577,8 @@ class RAGService:
                         seen_web_urls.add(result.url)
                         web_citations.append(WebCitation.from_raw(result.to_dict()))
                 web_citations_payload = [wc.to_dict() for wc in web_citations]
+                if web_citations_payload:
+                    metadata_payload = {**metadata_payload, "web_sources": web_citations_payload}
 
                 # 6. Persist assistant message
                 asst_msg = await ConversationService.create_message(
