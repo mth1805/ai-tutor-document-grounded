@@ -28,6 +28,7 @@ MIGRATIONS = (
     "20261125120000_add_get_due_queued_chat_generations.sql",
     "20261126120000_add_atomic_direct_chat_reply_rpc.sql",
     "20261127120000_harden_c2_production_rpc_grants.sql",
+    "20261206150000_harden_chat_generation_integrity_trigger.sql",
 )
 
 
@@ -350,10 +351,10 @@ async def _install_worker_integration_schema(connection, schema: str, migration_
     await connection.exec_driver_sql(f'''CREATE POLICY m_delete ON "{schema}".messages
         FOR DELETE TO authenticated USING (EXISTS (SELECT 1 FROM "{schema}".conversations c
             WHERE c.id = conversation_id AND c.user_id = auth.uid()))''')
+    await connection.exec_driver_sql(f'REVOKE ALL ON "{schema}".messages FROM PUBLIC, anon, authenticated, service_role')
     await connection.exec_driver_sql(f'GRANT SELECT, DELETE ON "{schema}".conversations TO authenticated')
     await connection.exec_driver_sql(f'GRANT SELECT ON "{schema}".messages TO authenticated')
     await connection.exec_driver_sql(f'GRANT INSERT, DELETE ON "{schema}".messages TO authenticated')
-    await connection.exec_driver_sql(f'GRANT SELECT, INSERT ON "{schema}".messages TO service_role')
     import sqlparse
     for migration in MIGRATIONS:
         migration_sql = (migration_dir / migration).read_text(encoding="utf-8").replace(
@@ -505,7 +506,6 @@ async def test_chat_generation_worker_postgres_rpc_integration():
         )
         message_id = await worker.run(generation_b_id, dispatch_token_b)
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             run = (await connection.execute(text(f'''SELECT state, termination_reason, worker_token,
                     worker_epoch, worker_heartbeat_at, assistant_message_id
                 FROM "{schema}".chat_generation_runs WHERE generation_id=:id'''),
@@ -647,15 +647,21 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             await connection.exec_driver_sql(f'''CREATE POLICY m_delete ON "{schema}".messages
                 FOR DELETE TO authenticated USING (EXISTS (SELECT 1 FROM "{schema}".conversations c
                     WHERE c.id = conversation_id AND c.user_id = auth.uid()))''')
+            await connection.exec_driver_sql(f'REVOKE ALL ON "{schema}".messages FROM PUBLIC, anon, authenticated, service_role')
             await connection.exec_driver_sql(f'GRANT SELECT, DELETE ON "{schema}".conversations TO authenticated')
             await connection.exec_driver_sql(f'GRANT SELECT ON "{schema}".messages TO authenticated')
             await connection.exec_driver_sql(f'GRANT INSERT, DELETE ON "{schema}".messages TO authenticated')
-            await connection.exec_driver_sql(f'GRANT SELECT, INSERT ON "{schema}".messages TO service_role')
             conversation_read_boundary = (await connection.execute(text('''
-                SELECT has_table_privilege('authenticated', :table_name, 'SELECT'),
-                       has_table_privilege('service_role', :table_name, 'SELECT')
-            '''), {"table_name": f'"{schema}".conversations'})).one()
-            assert conversation_read_boundary == (True, False)
+                SELECT has_table_privilege('authenticated', :conv_table, 'SELECT'),
+                       has_table_privilege('service_role', :conv_table, 'SELECT'),
+                       has_table_privilege('authenticated', :msg_table, 'SELECT'),
+                       has_table_privilege('service_role', :msg_table, 'SELECT'),
+                       has_table_privilege('service_role', :msg_table, 'INSERT')
+            '''), {
+                "conv_table": f'"{schema}".conversations',
+                "msg_table": f'"{schema}".messages',
+            })).one()
+            assert conversation_read_boundary == (True, False, True, False, False)
             await connection.execute(text(f'''INSERT INTO "{schema}".conversations(id,user_id)
                 VALUES (:c1,:u1),(:c2,:u2)'''), {"c1": conversation_id, "u1": owner,
                                                  "c2": other_conversation_id, "u2": other_owner})
@@ -794,6 +800,43 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             assert all(any("search_path=pg_catalog, public, pg_temp" in setting
                            for setting in path) for path in worker_claim_paths)
 
+            # Deferred integrity trigger function must be SECURITY DEFINER with
+            # minimal search_path and revoked direct EXECUTE for all non-owner roles.
+            integrity_fn_acl = (await connection.execute(text('''
+                SELECT has_function_privilege('service_role', p.oid, 'EXECUTE'),
+                       has_function_privilege('authenticated', p.oid, 'EXECUTE'),
+                       has_function_privilege('anon', p.oid, 'EXECUTE'),
+                       NOT EXISTS (
+                           SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+                            WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+                       ),
+                       p.prosecdef, p.proconfig
+                  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                 WHERE n.nspname=:schema AND p.proname='assert_chat_generation_integrity'
+            '''), {"schema": schema})).one()
+            assert integrity_fn_acl[0:5] == (False, False, False, True, True)
+            assert any("search_path=pg_catalog, pg_temp" in item
+                       for item in integrity_fn_acl[5])
+
+        # Direct execution of assert_chat_generation_integrity() is denied for all roles.
+        for caller_role in ("anon", "authenticated", "service_role"):
+            async with engine.begin() as connection:
+                await _as_role(connection, caller_role, owner if caller_role != "anon" else None)
+                with pytest.raises(DBAPIError) as direct_trigger_call:
+                    async with connection.begin_nested():
+                        await connection.exec_driver_sql(
+                            f'DO $$ BEGIN PERFORM "{schema}".assert_chat_generation_integrity(); END $$;'
+                        )
+                assert direct_trigger_call.value.orig.sqlstate in {"42501", "0A000"}
+
+        # Production ACL proof: service_role direct SELECT on messages still fails 42501.
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
+            with pytest.raises(DBAPIError) as sr_msg_denied:
+                async with connection.begin_nested():
+                    await connection.execute(text(f'SELECT count(*) FROM "{schema}".messages'))
+            assert sr_msg_denied.value.orig.sqlstate == "42501"
+
         # The authenticated role must be unable to invoke the atomic acceptance
         # RPC, even with a valid owner and a fully valid snapshot payload.
         denied_generation = uuid.uuid4()
@@ -823,7 +866,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                     })
             assert authenticated_acceptance.value.orig.sqlstate == "42501"
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             assert await connection.scalar(text(f'''SELECT count(*) FROM "{schema}".chat_generation_runs
                 WHERE generation_id=:id'''), {"id": denied_generation}) == 0
             assert await connection.scalar(text(f'''SELECT count(*) FROM "{schema}".messages
@@ -1092,7 +1134,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                     })
             assert stale_context.value.orig.sqlstate == "40001"
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             assert await connection.scalar(text(f'''SELECT count(*) FROM "{schema}".chat_generation_runs
                 WHERE generation_id=:id'''), {"id": stale_generation}) == 0
             assert await connection.scalar(text(f'''SELECT count(*) FROM "{schema}".messages
@@ -1642,16 +1683,27 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                 FROM "{schema}".chat_generation_runs WHERE generation_id=:id'''),
                 {"id": generation_id})).one()
             assert retained_identity == (claim.worker_token, claim.worker_epoch)
+            assert await connection.scalar(text(f'''SELECT count(*) FROM "{schema}".chat_generation_private_checkpoints
+                WHERE generation_id=:id'''), {"id": generation_id}) == 0
+            assert await connection.scalar(text(f'''SELECT count(*) FROM "{schema}".chat_generation_subscribers
+                WHERE generation_id=:id'''), {"id": generation_id}) == 0
+            stale_checkpoint = await connection.scalar(text(
+                f'''SELECT "{schema}".checkpoint_chat_generation(
+                    :id,:token,:epoch,2,'late','late overwrite','late safe')'''
+            ), {"id": generation_id, "token": claim.worker_token, "epoch": claim.worker_epoch})
+            stale_final = await connection.scalar(text(
+                f'''SELECT "{schema}".finalize_chat_generation_worker(
+                    :id,:token,:epoch,'failed','late_failure','late overwrite','[]'::jsonb,NULL)'''
+            ), {"id": generation_id, "token": claim.worker_token, "epoch": claim.worker_epoch})
+            assert stale_checkpoint is False and stale_final == message_id
+
+        async with engine.begin() as connection:
             state, linked_id, count = (await connection.execute(text(f'''
                 SELECT r.state, r.assistant_message_id,
                        (SELECT count(*) FROM "{schema}".messages m WHERE m.generation_id=r.generation_id)
                   FROM "{schema}".chat_generation_runs r WHERE r.generation_id=:id
             '''), {"id": generation_id})).one()
             assert (state, linked_id, count) == ("completed", message_id, 1)
-            assert await connection.scalar(text(f'''SELECT count(*) FROM "{schema}".chat_generation_private_checkpoints
-                WHERE generation_id=:id'''), {"id": generation_id}) == 0
-            assert await connection.scalar(text(f'''SELECT count(*) FROM "{schema}".chat_generation_subscribers
-                WHERE generation_id=:id'''), {"id": generation_id}) == 0
             with pytest.raises(DBAPIError):
                 async with connection.begin_nested():
                     await connection.execute(text(f'''INSERT INTO "{schema}".messages(
@@ -1664,15 +1716,13 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                         id,conversation_id,role,content,generation_status,generation_id)
                         VALUES (:id,:conversation,'assistant','duplicate','completed',:generation)'''),
                         {"id": uuid.uuid4(), "conversation": conversation_id, "generation": generation_id})
-            stale_checkpoint = await connection.scalar(text(
-                f'''SELECT "{schema}".checkpoint_chat_generation(
-                    :id,:token,:epoch,2,'late','late overwrite','late safe')'''
-            ), {"id": generation_id, "token": claim.worker_token, "epoch": claim.worker_epoch})
-            stale_final = await connection.scalar(text(
-                f'''SELECT "{schema}".finalize_chat_generation_worker(
-                    :id,:token,:epoch,'failed','late_failure','late overwrite','[]'::jsonb,NULL)'''
-            ), {"id": generation_id, "token": claim.worker_token, "epoch": claim.worker_epoch})
-            assert stale_checkpoint is False and stale_final == message_id
+            # Deferred integrity trigger must still reject invalid generation/message status mismatch with 23514.
+            with pytest.raises(DBAPIError) as mismatch_status_err:
+                async with connection.begin_nested():
+                    await connection.execute(text(f'''UPDATE "{schema}".messages
+                        SET generation_status='failed' WHERE id=:mid'''), {"mid": message_id})
+                    await connection.exec_driver_sql("SET CONSTRAINTS ALL IMMEDIATE")
+            assert mismatch_status_err.value.orig.sqlstate == "23514"
 
         # Owner RLS hides another user's run; private checkpoint permissions do
         # not expose even rejected raw content, and history contains no checkpoint.
@@ -1841,6 +1891,7 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                     {"id": race_id, "token": race_claim.worker_token, "epoch": race_claim.worker_epoch})
             else:
                 assert race_state == "interrupted" and race_claim is None
+        async with engine.begin() as connection:
             race_row = (await connection.execute(text(f'''SELECT r.state,r.termination_reason,m.content,
                 m.citations,m.generation_status,(SELECT count(*) FROM "{schema}".messages linked
                   WHERE linked.generation_id=r.generation_id)
@@ -1938,6 +1989,7 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             assert await connection.scalar(text(
                 f'SELECT "{schema}".claim_chat_generation_dispatch(:id,30)'
             ), {"id": expired_exhaustion_id}) is None
+        async with engine.begin() as connection:
             exhaustion = (await connection.execute(text(f'''SELECT r.state,r.termination_reason,
                 m.generation_status,r.worker_token,r.worker_epoch,
                 (SELECT count(*) FROM "{schema}".messages linked
@@ -1969,7 +2021,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                 ), {"id": exhausted_id, "token": dispatch})
                 assert result == ("failed" if attempt == 5 else "queued")
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             exhausted_row = (await connection.execute(text(f'''SELECT state,worker_token,worker_epoch,
                 (SELECT count(*) FROM "{schema}".messages m WHERE m.generation_id=:id)
                 FROM "{schema}".chat_generation_runs WHERE generation_id=:id'''),
@@ -2026,6 +2077,7 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             assert await connection.scalar(text(f'''SELECT "{schema}".finalize_chat_generation_worker(
                 :id,:token,:epoch,'completed','late','late answer','[]'::jsonb,NULL)'''),
                 {"id": stale_id, "token": claim.worker_token, "epoch": claim.worker_epoch}) is None
+        async with engine.begin() as connection:
             before_recovery = (await connection.execute(text(f'''SELECT cp.checkpoint_seq,
                 cp.partial_content,cp.safe_partial_content,r.state,
                 r.worker_heartbeat_at,r.worker_lease_expires_at,
@@ -2035,12 +2087,18 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                 WHERE r.generation_id=:id'''), {"id": stale_id})).one()
             assert before_recovery == (1, "raw rejected", "approved partial", "running",
                                        heartbeat_before[0], heartbeat_before[1], 0)
+        async with engine.begin() as connection:
+            await _as_role(connection, "service_role")
             recovered = await connection.scalar(text(f'''SELECT "{schema}".recover_stale_chat_generation(
                 :id,:token,:epoch)'''), {"id": stale_id, "token": claim.worker_token, "epoch": claim.worker_epoch})
             assert recovered is not None
             assert await connection.scalar(text(f'''SELECT "{schema}".checkpoint_chat_generation(
                 :id,:token,:epoch,2,'late','late','late')'''),
                 {"id": stale_id, "token": claim.worker_token, "epoch": claim.worker_epoch}) is False
+            assert await connection.scalar(text(f'''SELECT "{schema}".finalize_chat_generation_worker(
+                :id,:token,:epoch,'completed','late retry','late answer','[]'::jsonb,NULL)'''),
+                {"id": stale_id, "token": claim.worker_token, "epoch": claim.worker_epoch}) is None
+        async with engine.begin() as connection:
             final_row = (await connection.execute(text(f'''SELECT r.state,r.termination_reason,m.content,m.citations,
                 r.worker_token,r.worker_epoch,m.id,(SELECT count(*) FROM "{schema}".messages linked
                     WHERE linked.generation_id=r.generation_id)
@@ -2049,9 +2107,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                 {"id": stale_id})).one()
             assert final_row == ("interrupted", "worker_lost", "approved partial", [], None,
                                  claim.worker_epoch + 1, recovered, 1)
-            assert await connection.scalar(text(f'''SELECT "{schema}".finalize_chat_generation_worker(
-                :id,:token,:epoch,'completed','late retry','late answer','[]'::jsonb,NULL)'''),
-                {"id": stale_id, "token": claim.worker_token, "epoch": claim.worker_epoch}) is None
 
         for cancel_reason, expected_reason in (
             ("user_requested", "user_cancelled"),
@@ -2085,6 +2140,12 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                     :id,:token,:epoch)'''),
                     {"id": recovery_id, "token": recovery_claim.worker_token,
                      "epoch": recovery_claim.worker_epoch})
+                assert recovery_message is not None
+                assert await connection.scalar(text(f'''SELECT "{schema}".finalize_chat_generation_worker(
+                    :id,:token,:epoch,'completed','late','late','[]'::jsonb,NULL)'''),
+                    {"id": recovery_id, "token": recovery_claim.worker_token,
+                     "epoch": recovery_claim.worker_epoch}) is None
+            async with engine.begin() as connection:
                 recovery_result = (await connection.execute(text(f'''SELECT r.state,r.termination_reason,
                     m.content,m.citations,r.worker_token,r.worker_epoch,
                     (SELECT count(*) FROM "{schema}".messages linked WHERE linked.generation_id=r.generation_id)
@@ -2093,11 +2154,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                     {"id": recovery_id})).one()
                 assert recovery_result == ("interrupted", expected_reason, "safe cancellation", [],
                                            None, recovery_claim.worker_epoch + 1, 1)
-                assert recovery_message is not None
-                assert await connection.scalar(text(f'''SELECT "{schema}".finalize_chat_generation_worker(
-                    :id,:token,:epoch,'completed','late','late','[]'::jsonb,NULL)'''),
-                    {"id": recovery_id, "token": recovery_claim.worker_token,
-                     "epoch": recovery_claim.worker_epoch}) is None
 
         # Each worker write and recovery serialize on the generation row. The
         # competing call is verified in pg_stat_activity as lock-blocked before
@@ -2180,7 +2236,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                 else:
                     assert rejected is False
             async with engine.begin() as connection:
-                await _as_role(connection, "service_role")
                 final_content = (await connection.execute(text(f'''SELECT m.content,m.citations
                     FROM "{schema}".chat_generation_runs r JOIN "{schema}".messages m
                       ON m.id=r.assistant_message_id WHERE r.generation_id=:id'''),
@@ -2211,7 +2266,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             cancellation_result = await blocked_cancel
             assert cancellation_result == ("completed", canonical_id)
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             canonical = (await connection.execute(text(f'''SELECT r.state,m.content,m.generation_status,
                 m.id,(SELECT count(*) FROM "{schema}".messages linked
                       WHERE linked.generation_id=r.generation_id)
@@ -2244,7 +2298,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             interrupted_id = await blocked_finalize
             assert interrupted_id is not None
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             interrupted = (await connection.execute(text(f'''SELECT r.state,r.termination_reason,
                 m.content,m.citations,m.generation_status,m.id,
                 (SELECT count(*) FROM "{schema}".messages linked
@@ -2407,11 +2460,12 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
                 :id,:token,:epoch,'completed','normal_finish','unvalidated full response',
                 '[{{"url":"https://unvalidated.invalid"}}]'::jsonb,NULL)'''),
                 {"id": stop_id, "token": stop_claim.worker_token, "epoch": stop_claim.worker_epoch})
+            assert stopped_message_id is not None
+        async with engine.begin() as connection:
             stopped_row = (await connection.execute(text(f'''SELECT r.state,r.termination_reason,m.generation_status,
                 m.content,m.citations
                 FROM "{schema}".chat_generation_runs r JOIN "{schema}".messages m
                   ON m.id=r.assistant_message_id WHERE r.generation_id=:id'''), {"id": stop_id})).one()
-            assert stopped_message_id is not None
             assert stopped_row == ("interrupted", "user_cancelled", "interrupted", "approved partial", [])
 
         expired_status_id, expired_status_claim = await _create_claimed_generation(engine, schema, owner)
@@ -2435,7 +2489,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             await connection.execute(text(f'DELETE FROM "{schema}".conversations WHERE id=:id'),
                                      {"id": stop_conversation})
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             assert await connection.scalar(text(f'SELECT count(*) FROM "{schema}".chat_generation_runs WHERE generation_id=:id'),
                                            {"id": stop_id}) == 0
             assert await connection.scalar(text(f'SELECT count(*) FROM "{schema}".messages WHERE generation_id=:id'),
@@ -2455,7 +2508,6 @@ async def test_chat_generation_migration_lifecycle_rls_fencing_and_cleanup():
             user_message_id = await connection.scalar(text(f'SELECT user_message_id FROM "{schema}".chat_generation_runs WHERE generation_id=:id'), {"id": generation_id})
             await connection.execute(text(f'DELETE FROM "{schema}".messages WHERE id=:id'), {"id": user_message_id})
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             assert await connection.scalar(text(f'SELECT count(*) FROM "{schema}".chat_generation_runs WHERE generation_id=:id'), {"id": generation_id}) == 0
             assert await connection.scalar(text(f'SELECT count(*) FROM "{schema}".messages WHERE generation_id=:id'), {"id": generation_id}) == 0
 
@@ -2693,7 +2745,8 @@ async def test_recover_stale_running_workers_postgres_integration():
             assert run["termination_reason"] == "worker_lost"
             assert run["assistant_message_id"] is not None
 
-            # 3. Verify assistant message was created with safe partial content and interrupted status
+        # 3. Verify assistant message was created with safe partial content and interrupted status
+        async with engine.begin() as connection:
             asst_msg = (await connection.execute(text(
                 f'SELECT role, content, generation_status FROM "{schema}".messages WHERE id = :mid'
             ), {"mid": run["assistant_message_id"]})).mappings().one()
@@ -2725,7 +2778,6 @@ async def test_recover_stale_running_workers_postgres_integration():
         assert recovered_again == 0
 
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             msg_count = await connection.scalar(text(
                 f'SELECT count(*) FROM "{schema}".messages WHERE conversation_id = :cid AND role = \'assistant\''
             ), {"cid": conv_id})
@@ -3306,7 +3358,6 @@ async def test_multi_call_whole_document_summary_checkpoint_sequence_postgres_in
 
         # 5. Verify final database state (completed, no false lease-loss/interrupted, valid citations & metadata)
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             run = (await connection.execute(text(
                 f'SELECT state, termination_reason, assistant_message_id '
                 f'FROM "{schema}".chat_generation_runs WHERE generation_id = :gid'
@@ -3574,7 +3625,6 @@ async def test_direct_reply_atomic_rpc_serialization_and_rollback_postgres_integ
                 )
 
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             msg_count = await connection.scalar(
                 text(f'SELECT count(*) FROM "{schema}".messages WHERE conversation_id = :cid'),
                 {"cid": c_accept_first},
@@ -3644,7 +3694,6 @@ async def test_direct_reply_atomic_rpc_serialization_and_rollback_postgres_integ
             assert a_msg.generation_metadata == {"error_type": "WebSearchError"}
 
         async with engine.begin() as connection:
-            await _as_role(connection, "service_role")
             stored = (await connection.execute(
                 text(f'''SELECT role, content, generation_status, generation_metadata
                          FROM "{schema}".messages

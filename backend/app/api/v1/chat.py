@@ -9,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.observability import request_id_context
 from app.core.security import AuthenticatedUser, get_current_user
 from app.db.session import get_db, service_role_session
 from app.models.message import Message
@@ -36,9 +37,44 @@ _BACKGROUND_DISPATCH_TASKS: set[asyncio.Task] = set()
 router = APIRouter(prefix="/conversations/{conversation_id}/chat", tags=["chat"])
 
 
+_SNAPSHOT_AUTHORIZATION_42501_MESSAGES: tuple[str, ...] = (
+    "conversation not found or unauthorized",
+    "workspace not found or unauthorized",
+    "workspace does not match conversation",
+    "selected document not found or unauthorized",
+    "snapshot evidence is not an authorized stored chunk",
+)
+_CANCEL_AUTHORIZATION_42501_MESSAGES: tuple[str, ...] = (
+    "generation not found",
+)
+
+
 def _dbapi_sqlstate(exc: BaseException) -> Optional[str]:
     orig = getattr(exc, "orig", None)
     return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+
+
+def _dbapi_primary_message(exc: BaseException) -> str:
+    """Extract a short, sanitized primary PostgreSQL error message without SQL/params."""
+    orig = getattr(exc, "orig", None)
+    cause = getattr(orig, "__cause__", None) if orig is not None else None
+    raw = (
+        getattr(cause, "message", None)
+        or getattr(orig, "message", None)
+        or (str(orig) if orig is not None else "")
+    )
+    first_line = str(raw).splitlines()[0].strip() if raw else ""
+    if len(first_line) > 200:
+        return first_line[:200] + "..."
+    return first_line
+
+
+def _is_expected_authorization_42501(
+    primary_message: str,
+    allowed_markers: tuple[str, ...],
+) -> bool:
+    lowered = primary_message.lower()
+    return any(marker in lowered for marker in allowed_markers)
 
 
 def _schedule_dispatch(generation_id: uuid.UUID) -> asyncio.Task:
@@ -283,27 +319,84 @@ async def stream_chat_message(
         ) from exc
     except DBAPIError as exc:
         sqlstate = _dbapi_sqlstate(exc)
+        primary_msg = _dbapi_primary_message(exc)
         err_text = str(exc)
+        req_id = request_id_context.get()
+        exc_class = type(getattr(exc, "orig", exc)).__name__
+        payload_dict = prepared.payload if isinstance(getattr(prepared, "payload", None), dict) else {}
+        gen_path = payload_dict.get("generation_path", "unknown")
+        evidence_count = len(payload_dict.get("evidence") or [])
+
         if sqlstate == "PZ001" or "ACTIVE_GENERATION_EXISTS" in err_text:
+            logger.warning(
+                "chat_snapshot_acceptance_conflict request_id=%s stage=accept_generation_snapshot "
+                "rpc=create_chat_generation_with_snapshot sqlstate=%s exception_class=%s "
+                "conversation_id=%s workspace_id=%s generation_id=%s",
+                req_id, sqlstate, exc_class, conversation_id, conversation.workspace_id, generation_id,
+            )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An active generation is already in progress for this conversation.",
             ) from exc
         if sqlstate == "40001" or "STALE_CONVERSATION_CONTEXT" in err_text:
+            logger.warning(
+                "chat_snapshot_acceptance_stale_context request_id=%s stage=accept_generation_snapshot "
+                "rpc=create_chat_generation_with_snapshot sqlstate=%s exception_class=%s "
+                "conversation_id=%s workspace_id=%s generation_id=%s",
+                req_id, sqlstate, exc_class, conversation_id, conversation.workspace_id, generation_id,
+            )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Conversation changed while preparing response. Please retry.",
             ) from exc
         if sqlstate == "23505":
+            logger.warning(
+                "chat_snapshot_acceptance_duplicate request_id=%s stage=accept_generation_snapshot "
+                "rpc=create_chat_generation_with_snapshot sqlstate=%s exception_class=%s "
+                "conversation_id=%s workspace_id=%s generation_id=%s",
+                req_id, sqlstate, exc_class, conversation_id, conversation.workspace_id, generation_id,
+            )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A conflicting generation request is already recorded. Please retry.",
             ) from exc
         if sqlstate == "42501":
+            if _is_expected_authorization_42501(primary_msg, _SNAPSHOT_AUTHORIZATION_42501_MESSAGES):
+                logger.warning(
+                    "chat_snapshot_acceptance_unauthorized request_id=%s stage=accept_generation_snapshot "
+                    "rpc=create_chat_generation_with_snapshot sqlstate=%s exception_class=%s "
+                    "conversation_id=%s workspace_id=%s generation_id=%s generation_path=%s "
+                    "evidence_count=%d has_document_id=%s has_active_document_id=%s pg_error=%r",
+                    req_id, sqlstate, exc_class, conversation_id, conversation.workspace_id,
+                    generation_id, gen_path, evidence_count,
+                    payload.document_id is not None, payload.active_document_id is not None,
+                    primary_msg,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Conversation or selected document not found or unauthorized.",
+                ) from exc
+            logger.error(
+                "chat_snapshot_acceptance_db_permission_error request_id=%s stage=accept_generation_snapshot "
+                "rpc=create_chat_generation_with_snapshot sqlstate=%s exception_class=%s "
+                "conversation_id=%s workspace_id=%s generation_id=%s generation_path=%s "
+                "evidence_count=%d has_document_id=%s has_active_document_id=%s pg_error=%r",
+                req_id, sqlstate, exc_class, conversation_id, conversation.workspace_id,
+                generation_id, gen_path, evidence_count,
+                payload.document_id is not None, payload.active_document_id is not None,
+                primary_msg,
+            )
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Conversation or selected document not found or unauthorized.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Unable to start chat generation due to an internal error. Please try again.",
             ) from exc
+        logger.error(
+            "chat_snapshot_acceptance_db_error request_id=%s stage=accept_generation_snapshot "
+            "rpc=create_chat_generation_with_snapshot sqlstate=%s exception_class=%s "
+            "conversation_id=%s workspace_id=%s generation_id=%s pg_error=%r",
+            req_id, sqlstate, exc_class, conversation_id, conversation.workspace_id,
+            generation_id, primary_msg,
+        )
         raise
 
     # 6. Immediate asynchronous dispatch trigger (retained background task; poller recovers on failure)
@@ -382,11 +475,38 @@ async def cancel_chat_generation(
             await service_db.commit()
         except DBAPIError as exc:
             await service_db.rollback()
-            if _dbapi_sqlstate(exc) == "42501":
+            sqlstate = _dbapi_sqlstate(exc)
+            primary_msg = _dbapi_primary_message(exc)
+            req_id = request_id_context.get()
+            exc_class = type(getattr(exc, "orig", exc)).__name__
+            if sqlstate == "42501":
+                if _is_expected_authorization_42501(primary_msg, _CANCEL_AUTHORIZATION_42501_MESSAGES):
+                    logger.warning(
+                        "chat_cancel_unauthorized request_id=%s stage=request_chat_generation_cancel "
+                        "rpc=request_chat_generation_cancel sqlstate=%s exception_class=%s "
+                        "conversation_id=%s generation_id=%s",
+                        req_id, sqlstate, exc_class, conversation_id, generation_id,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Generation run not found.",
+                    ) from exc
+                logger.error(
+                    "chat_cancel_db_permission_error request_id=%s stage=request_chat_generation_cancel "
+                    "rpc=request_chat_generation_cancel sqlstate=%s exception_class=%s "
+                    "conversation_id=%s generation_id=%s pg_error=%r",
+                    req_id, sqlstate, exc_class, conversation_id, generation_id, primary_msg,
+                )
                 raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Generation run not found.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Unable to cancel chat generation due to an internal error. Please try again.",
                 ) from exc
+            logger.error(
+                "chat_cancel_db_error request_id=%s stage=request_chat_generation_cancel "
+                "rpc=request_chat_generation_cancel sqlstate=%s exception_class=%s "
+                "conversation_id=%s generation_id=%s pg_error=%r",
+                req_id, sqlstate, exc_class, conversation_id, generation_id, primary_msg,
+            )
             raise
 
         state = cancel_row["state"] if cancel_row else "cancel_requested"

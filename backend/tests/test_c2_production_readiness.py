@@ -203,12 +203,17 @@ async def test_assistant_write_paths_accept_every_supported_status(valid_status)
         ("40001", "STALE_CONVERSATION_CONTEXT", 409),
         ("23505", "duplicate key value", 409),
         ("42501", "conversation not found or unauthorized", 404),
+        ("42501", "workspace not found or unauthorized", 404),
+        ("42501", "selected document not found or unauthorized", 404),
+        ("42501", "snapshot evidence is not an authorized stored chunk", 404),
+        ("42501", "permission denied for table messages", 500),
+        ("42501", "permission denied for function create_chat_generation_with_snapshot", 500),
     ],
 )
 async def test_stream_chat_maps_snapshot_acceptance_db_errors_cleanly(
     override_auth_and_db, sqlstate, message, expected_status
 ):
-    """Acceptance race/conflict errors return 409/404 instead of unhandled 500."""
+    """Acceptance race/auth errors map to 409/404; unexpected DB ACL 42501 maps to 500."""
     with patch("app.services.conversation_service.ConversationService.get_conversation", AsyncMock(return_value=_mock_conversation())), \
          patch("app.api.v1.chat.prepare_generation_context", AsyncMock(return_value={
              "type": "snapshot",
@@ -226,6 +231,51 @@ async def test_stream_chat_maps_snapshot_acceptance_db_errors_cleanly(
                 json={"content": "Concurrent question"},
             )
             assert resp.status_code == expected_status
+            if expected_status == 500:
+                assert "permission denied" not in resp.text.lower()
+                assert "messages" not in resp.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_db_permission_42501_logs_structured_diagnostics_without_secrets(
+    override_auth_and_db, caplog
+):
+    """Unexpected PostgreSQL 42501 logs safe structured diagnostics and never leaks DB internals or message content."""
+    import logging
+
+    secret_query = "TOP_SECRET_USER_QUESTION_PAYLOAD_12345"
+    prepared_mock = MagicMock(spec=PreparedSnapshot)
+    prepared_mock.payload = {"generation_path": "document", "evidence": [{"chunk_id": "c1"}]}
+
+    with caplog.at_level(logging.WARNING, logger="app.api.v1.chat"), \
+         patch("app.services.conversation_service.ConversationService.get_conversation", AsyncMock(return_value=_mock_conversation())), \
+         patch("app.api.v1.chat.prepare_generation_context", AsyncMock(return_value={
+             "type": "snapshot",
+             "prepared": prepared_mock,
+             "normalized_mode": "Detailed Guidance",
+             "fingerprint": "a" * 64,
+             "selected_document_ids": [],
+         })), \
+         patch("app.api.v1.chat.service_role_session") as mock_srs, \
+         patch(
+             "app.api.v1.chat.accept_generation_snapshot",
+             AsyncMock(side_effect=_make_dbapi_error("42501", "permission denied for table messages")),
+         ):
+        mock_srs.return_value.__aenter__.return_value = AsyncMock()
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                f"/api/v1/conversations/{TEST_CONV_ID}/chat",
+                json={"content": secret_query},
+            )
+
+    assert resp.status_code == 500
+    assert "permission denied" not in resp.text.lower()
+    assert "messages" not in resp.text.lower()
+    error_logs = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert any("chat_snapshot_acceptance_db_permission_error" in msg for msg in error_logs)
+    assert any("sqlstate=42501" in msg and "stage=accept_generation_snapshot" in msg for msg in error_logs)
+    assert any("exception_class=_FakeOrigError" in msg for msg in error_logs)
+    assert all(secret_query not in msg for msg in error_logs)
 
 
 @pytest.mark.asyncio
@@ -269,6 +319,33 @@ async def test_cancel_endpoint_maps_42501_race_to_404(override_auth_and_db):
                 f"/api/v1/conversations/{TEST_CONV_ID}/chat/{TEST_GEN_ID}/cancel"
             )
             assert resp.status_code == 404
+            fake_db.rollback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancel_endpoint_maps_42501_db_permission_error_to_500(override_auth_and_db):
+    with patch("app.services.conversation_service.ConversationService.get_conversation", AsyncMock(return_value=_mock_conversation())), \
+         patch("app.api.v1.chat.service_role_session") as mock_srs:
+        fake_db = AsyncMock()
+        mock_srs.return_value.__aenter__.return_value = fake_db
+        res_owner = MagicMock()
+        res_owner.mappings().fetchone.return_value = {
+            "generation_id": TEST_GEN_ID,
+            "conversation_id": TEST_CONV_ID,
+            "user_id": TEST_USER_ID,
+            "state": "running",
+        }
+        fake_db.execute.side_effect = [
+            res_owner,
+            MagicMock(),
+            _make_dbapi_error("42501", "permission denied for table messages"),
+        ]
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                f"/api/v1/conversations/{TEST_CONV_ID}/chat/{TEST_GEN_ID}/cancel"
+            )
+            assert resp.status_code == 500
+            assert "permission denied" not in resp.text.lower()
             fake_db.rollback.assert_awaited_once()
 
 
