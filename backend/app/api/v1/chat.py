@@ -313,6 +313,24 @@ async def stream_chat_message(
             detail=str(exc),
         ) from exc
     except SnapshotPreparationError as exc:
+        payload_dict = prepared.payload if isinstance(getattr(prepared, "payload", None), dict) else {}
+        resolved_ref = payload_dict.get("resolved_document_references") or {}
+        logger.warning(
+            "chat_snapshot_preparation_rejected request_id=%s stage=accept_generation_snapshot "
+            "conversation_id=%s workspace_id=%s generation_id=%s generation_path=%s "
+            "has_document_id=%s has_active_document_id=%s has_resolved_document_id=%s "
+            "has_snapshot_resolved_doc_id=%s reason=%r",
+            request_id_context.get(),
+            conversation_id,
+            conversation.workspace_id,
+            generation_id,
+            payload_dict.get("generation_path", "unknown"),
+            payload.document_id is not None,
+            payload.active_document_id is not None,
+            prep_result.get("resolved_document_id") is not None,
+            resolved_ref.get("document_id") is not None,
+            str(exc)[:200],
+        )
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),

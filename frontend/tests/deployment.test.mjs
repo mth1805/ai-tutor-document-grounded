@@ -217,7 +217,7 @@ test('ChatArea renders distinct status notices for incomplete and interrupted re
   assert.match(chatAreaSource, /msg\.generation_status === "blocked" && "Generation was blocked\."/);
   assert.match(chatAreaSource, /msg\.generation_status === "failed" && "Generation failed\."/);
   assert.match(chatAreaSource, /msg\.generation_status === "unverified" && "Completion could not be verified\."/);
-  assert.match(chatAreaSource, /msg\.generation_metadata\?\.web_sources/);
+  assert.match(chatAreaSource, /resolveMessageWebSources\(msg\)|msg\.generation_metadata\?\.web_sources/);
   assert.match(chatAreaSource, /generation_status: "interrupted"/);
 });
 

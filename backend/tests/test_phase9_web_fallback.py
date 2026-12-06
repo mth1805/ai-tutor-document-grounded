@@ -893,3 +893,156 @@ def test_min_answerable_threshold_is_the_routing_control(monkeypatch):
     assert data["has_sufficient_evidence"] is True
     assert mock_llm.call_count == 1
     assert mock_web.call_count == 0   # Tavily NOT called
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Document-First + Active Document Web Fallback + Reload Persistence
+# ---------------------------------------------------------------------------
+
+
+def test_rnn_document_first_relu_web_fallback_and_reload_persistence(monkeypatch):
+    """Production E2E flow: RNN doc active -> RNN uses doc, ReLU falls back to web cleanly, follow-up returns to doc."""
+    monkeypatch.setattr(settings, "WEB_SEARCH_FALLBACK_ENABLED", True)
+    monkeypatch.setattr(settings, "MIN_ANSWERABLE_RERANK_SCORE", 0.55)
+    monkeypatch.setattr(settings, "RETRIEVAL_ROUTING_MODE", "always_quality")
+
+    ws_id, conv_id = _create_workspace_and_conversation()
+    rnn_doc_id, _ = _register_document_and_chunk(
+        ws_id,
+        "Recurrent Neural Networks (RNN) process sequential data by maintaining a hidden state across time steps.",
+        page_start=2,
+        page_end=2,
+    )
+
+    mock_web = MockWebSearchProvider(results=[
+        {
+            "title": "Bad Script",
+            "url": "javascript:alert(1)",
+            "content": "Should be stripped.",
+            "domain": "evil.test",
+        },
+        {
+            "title": "PyTorch ReLU Docs",
+            "url": "https://pytorch.org/docs/stable/generated/torch.nn.ReLU.html",
+            "content": "ReLU applies max(0, x) element-wise to introduce non-linearity.",
+            "domain": "pytorch.org",
+        },
+    ])
+    set_web_search_provider(mock_web)
+
+    # 1. Question covered by RNN document -> Document RAG, Tavily NOT called
+    set_reranker_provider(FixedScoreRerankerProvider(score=0.88))
+    set_llm_provider(MockLLMProvider(
+        default_response="An RNN processes sequential data using a hidden state [Source 1].",
+        tokens=["An RNN ", "processes sequential data ", "using a hidden state [Source 1]."],
+    ))
+    res_rnn = client.post(
+        f"/api/v1/conversations/{conv_id}/chat",
+        headers=HEADERS_A,
+        json={
+            "content": "RNN là gì?",
+            "chat_mode": "Detailed Guidance",
+            "workspace_id": ws_id,
+            "active_document_id": str(rnn_doc_id),
+        },
+    )
+    assert res_rnn.status_code == 200
+    events_rnn = _parse_sse(res_rnn.text)
+    assert events_rnn[-1][0] == "completed"
+    done_rnn = events_rnn[-1][1]
+    assert done_rnn["used_web_fallback"] is False
+    assert done_rnn["source_mode"] == "document"
+    assert done_rnn["web_sources"] == []
+    assert len(done_rnn["citations"]) == 1
+    assert mock_web.call_count == 0
+
+    # 2. Question NOT covered by RNN document ("What is ReLU?") with active_document_id still set
+    set_reranker_provider(FixedScoreRerankerProvider(score=0.15))
+    set_llm_provider(MockLLMProvider(
+        default_response="ReLU (Rectified Linear Unit) is an activation function defined as max(0, x).",
+        tokens=["ReLU (Rectified Linear Unit) ", "is an activation function defined as max(0, x)."],
+    ))
+    res_relu = client.post(
+        f"/api/v1/conversations/{conv_id}/chat",
+        headers=HEADERS_A,
+        json={
+            "content": "What is ReLU?",
+            "chat_mode": "Detailed Guidance",
+            "workspace_id": ws_id,
+            "active_document_id": str(rnn_doc_id),
+        },
+    )
+    assert res_relu.status_code == 200
+    events_relu = _parse_sse(res_relu.text)
+    assert events_relu[0][0] == "accepted"
+    assert events_relu[-1][0] == "completed"
+    done_relu = events_relu[-1][1]
+    assert mock_web.call_count == 1
+    assert done_relu["used_web_fallback"] is True
+    assert done_relu["source_mode"] == "web"
+    assert done_relu["citations"] == []
+    assert len(done_relu["web_sources"]) == 1
+    assert done_relu["web_sources"][0]["url"] == "https://pytorch.org/docs/stable/generated/torch.nn.ReLU.html"
+    assert done_relu["web_sources"][0]["title"] == "PyTorch ReLU Docs"
+    assert done_relu["web_sources"][0]["domain"] == "pytorch.org"
+    assert done_relu["web_sources"][0]["source_id"] == "web_1"
+
+    # Reload messages -> source attribution and web_sources persist cleanly
+    reloaded = client.get(f"/api/v1/conversations/{conv_id}/messages", headers=HEADERS_A)
+    assert reloaded.status_code == 200
+    msgs = reloaded.json()
+    relu_asst = msgs[-1]
+    assert relu_asst["role"] == "assistant"
+    meta = relu_asst["generation_metadata"]
+    assert meta["source_mode"] == "web"
+    assert meta["used_web_fallback"] is True
+    assert len(meta["web_sources"]) == 1
+    assert meta["web_sources"][0]["url"] == "https://pytorch.org/docs/stable/generated/torch.nn.ReLU.html"
+
+    # 3. Follow-up covered by RNN doc -> Document RAG resumes without triggering web search
+    set_reranker_provider(FixedScoreRerankerProvider(score=0.90))
+    set_llm_provider(MockLLMProvider(
+        default_response="Hidden states carry sequential memory across steps [Source 1].",
+        tokens=["Hidden states carry sequential memory across steps [Source 1]."],
+    ))
+    res_followup = client.post(
+        f"/api/v1/conversations/{conv_id}/chat",
+        headers=HEADERS_A,
+        json={
+            "content": "Explain hidden states in RNN.",
+            "chat_mode": "Detailed Guidance",
+            "workspace_id": ws_id,
+            "active_document_id": str(rnn_doc_id),
+        },
+    )
+    assert res_followup.status_code == 200
+    events_followup = _parse_sse(res_followup.text)
+    assert events_followup[-1][0] == "completed"
+    assert events_followup[-1][1]["source_mode"] == "document"
+    assert events_followup[-1][1]["used_web_fallback"] is False
+    assert mock_web.call_count == 1  # unchanged — Tavily not called
+
+    # 4. Unauthorized document selection is still rejected with 404
+    unauthorized_doc_id = uuid.uuid4()
+    _IN_MEMORY_DOCUMENTS[unauthorized_doc_id] = Document(
+        id=unauthorized_doc_id,
+        workspace_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        original_filename="Private.pdf",
+        storage_path="other/private.pdf",
+        mime_type="application/pdf",
+        file_size=512,
+        status="processed",
+        embedding_status="completed",
+        created_at=datetime.now(timezone.utc),
+    )
+    res_unauth = client.post(
+        f"/api/v1/conversations/{conv_id}/chat",
+        headers=HEADERS_A,
+        json={
+            "content": "What is ReLU?",
+            "workspace_id": ws_id,
+            "document_id": str(unauthorized_doc_id),
+        },
+    )
+    assert res_unauth.status_code == 404

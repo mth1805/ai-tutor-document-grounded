@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import React from 'react';
 import ts from 'typescript';
 import * as citationUtils from '../src/lib/citation-utils.ts';
+import * as sourceAttribution from '../src/lib/source-attribution.ts';
 
 function compile(path, dependencies) {
   const source = readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -42,6 +43,7 @@ test('chat submission carries only the viewer document in the current workspace'
         useParams: () => ({ workspaceId: 'workspace', conversationId: 'conversation' }) };
       if (name === '@/lib/auth-context') return { useAuth: () => ({ user: { id: 'user' }, token: 'test-token' }) };
       if (name === '@/lib/document-context') return { useDocument: () => ({ selectedDocument: selected }) };
+      if (name === '@/lib/source-attribution') return sourceAttribution;
       if (name === '@/lib/api') return { apiClient: { streamChat: async (_cid, payload) => { sent = payload; } } };
       if (name === 'lucide-react') return new Proxy({}, { get: () => () => null });
       return {};
@@ -100,6 +102,7 @@ test('chat citation handler opens the verified document and page, with unambiguo
       if (name === 'next/navigation') return { useRouter: () => ({}), useParams: () => ({ workspaceId: 'workspace', conversationId: 'thread' }) };
       if (name === '@/lib/auth-context') return { useAuth: () => ({ user: { id: 'user' }, token: 'test-token' }) };
       if (name === '@/lib/citation-utils') return citationUtils;
+      if (name === '@/lib/source-attribution') return sourceAttribution;
       if (name === '@/components/MarkdownRenderer') return { MarkdownRenderer };
       if (name === '@/lib/document-context') return { useDocument: () => ({ selectedDocument: null,
         setIsViewerCollapsed() {}, setSelectedDocument: (...args) => { selected = args; } }) };

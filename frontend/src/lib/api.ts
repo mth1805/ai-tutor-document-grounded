@@ -50,8 +50,11 @@ export interface Citation {
   snippet?: string;
 }
 
+export type SourceMode = "document" | "web" | "hybrid";
+
 export interface WebCitation {
   source_type: "web";
+  source_id?: string;
   title: string;
   url: string;
   domain: string;
@@ -65,6 +68,8 @@ export interface Message {
   content: string;
   citations?: Citation[];
   web_sources?: WebCitation[];
+  source_mode?: SourceMode | null;
+  used_web_fallback?: boolean;
   generation_status?: GenerationStatus | null;
   generation_metadata?: GenerationMetadata | null;
   created_at: string;
@@ -87,17 +92,37 @@ export interface GenerationMetadata {
   error_classification?: string;
   error_code?: number;
   http_status?: number;
+  source_mode?: SourceMode;
+  used_web_fallback?: boolean;
+  fallback_reason?: string;
   web_sources?: WebCitation[];
 }
 
 export function resolveMessageWebSources(
   message: Pick<Message, "web_sources" | "generation_metadata">
 ): WebCitation[] {
-  if (Array.isArray(message.web_sources) && message.web_sources.length > 0) {
-    return message.web_sources;
-  }
-  const persisted = message.generation_metadata?.web_sources;
-  return Array.isArray(persisted) ? persisted : [];
+  const raw =
+    Array.isArray(message.web_sources) && message.web_sources.length > 0
+      ? message.web_sources
+      : Array.isArray(message.generation_metadata?.web_sources)
+        ? message.generation_metadata.web_sources
+        : [];
+  const seen = new Set<string>();
+  return raw.filter((item): item is WebCitation => {
+    if (!item || typeof item.url !== "string") return false;
+    const trimmed = item.url.trim();
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      if (parsed.username || parsed.password) return false;
+      const key = `${parsed.protocol}//${parsed.host.toLowerCase().replace(/^www\./, "")}${parsed.pathname.replace(/\/+$/, "")}${parsed.search}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 export interface ChatStreamCallbacks {
@@ -109,6 +134,7 @@ export interface ChatStreamCallbacks {
     content: string;
     citations: Citation[];
     web_sources?: WebCitation[];
+    source_mode?: SourceMode;
     has_sufficient_evidence: boolean;
     used_web_fallback?: boolean;
     solver?: SolverMetadata;
@@ -784,14 +810,26 @@ export const apiClient = {
             } else if (eventName === "completed") {
               if (terminalEventReceived) continue;
               terminalEventReceived = true;
-              const webSources = data.web_sources || [];
+              const webSources = resolveMessageWebSources({
+                web_sources: data.web_sources,
+                generation_metadata: data.generation_metadata,
+              });
+              const usedWebFallback = Boolean(
+                webSources.length > 0 ||
+                data.used_web_fallback ||
+                data.source_mode === "web" ||
+                data.generation_metadata?.used_web_fallback
+              );
+              const sourceMode: SourceMode | undefined =
+                data.source_mode || data.generation_metadata?.source_mode || (usedWebFallback ? "web" : undefined);
               callbacks.onDone?.({
                 message_id: data.message_id,
                 content: data.content,
                 citations: data.citations || [],
                 web_sources: webSources,
-                has_sufficient_evidence: !(webSources.length > 0 || data.used_web_fallback),
-                used_web_fallback: Boolean(webSources.length > 0 || data.used_web_fallback),
+                source_mode: sourceMode,
+                has_sufficient_evidence: !usedWebFallback,
+                used_web_fallback: usedWebFallback,
                 solver: data.solver,
                 generation_status: data.generation_status || "completed",
                 generation_metadata: data.generation_metadata || null,
@@ -799,14 +837,26 @@ export const apiClient = {
             } else if (eventName === "incomplete") {
               if (terminalEventReceived) continue;
               terminalEventReceived = true;
-              const webSources = data.web_sources || [];
+              const webSources = resolveMessageWebSources({
+                web_sources: data.web_sources,
+                generation_metadata: data.generation_metadata,
+              });
+              const usedWebFallback = Boolean(
+                webSources.length > 0 ||
+                data.used_web_fallback ||
+                data.source_mode === "web" ||
+                data.generation_metadata?.used_web_fallback
+              );
+              const sourceMode: SourceMode | undefined =
+                data.source_mode || data.generation_metadata?.source_mode || (usedWebFallback ? "web" : undefined);
               callbacks.onDone?.({
                 message_id: data.message_id,
                 content: data.content,
                 citations: data.citations || [],
                 web_sources: webSources,
-                has_sufficient_evidence: !(webSources.length > 0 || data.used_web_fallback),
-                used_web_fallback: Boolean(webSources.length > 0 || data.used_web_fallback),
+                source_mode: sourceMode,
+                has_sufficient_evidence: !usedWebFallback,
+                used_web_fallback: usedWebFallback,
                 solver: data.solver,
                 generation_status: "incomplete",
                 generation_metadata: data.generation_metadata || null,
@@ -814,14 +864,26 @@ export const apiClient = {
             } else if (eventName === "interrupted") {
               if (terminalEventReceived) continue;
               terminalEventReceived = true;
-              const webSources = data.web_sources || [];
+              const webSources = resolveMessageWebSources({
+                web_sources: data.web_sources,
+                generation_metadata: data.generation_metadata,
+              });
+              const usedWebFallback = Boolean(
+                webSources.length > 0 ||
+                data.used_web_fallback ||
+                data.source_mode === "web" ||
+                data.generation_metadata?.used_web_fallback
+              );
+              const sourceMode: SourceMode | undefined =
+                data.source_mode || data.generation_metadata?.source_mode || (usedWebFallback ? "web" : undefined);
               callbacks.onDone?.({
                 message_id: data.message_id,
                 content: data.content,
                 citations: data.citations || [],
                 web_sources: webSources,
-                has_sufficient_evidence: !(webSources.length > 0 || data.used_web_fallback),
-                used_web_fallback: Boolean(webSources.length > 0 || data.used_web_fallback),
+                source_mode: sourceMode,
+                has_sufficient_evidence: !usedWebFallback,
+                used_web_fallback: usedWebFallback,
                 solver: data.solver,
                 generation_status: "interrupted",
                 generation_metadata: data.generation_metadata || null,

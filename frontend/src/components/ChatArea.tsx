@@ -19,8 +19,14 @@ import {
   Lightbulb,
   CheckCircle2,
   ExternalLink,
+  Globe,
 } from "lucide-react";
-import { apiClient, Message, Citation, WebCitation, GenerationStatus } from "@/lib/api";
+import { apiClient, Message, Citation, GenerationStatus } from "@/lib/api";
+import {
+  resolveMessageSourceMode,
+  resolveMessageWebSources,
+  SOURCE_ATTRIBUTION_META,
+} from "@/lib/source-attribution";
 import { useAuth } from "@/lib/auth-context";
 import { useDocument } from "@/lib/document-context";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
@@ -182,6 +188,10 @@ export function ChatArea() {
                     content: payload.content || accumulatedContent,
                     citations: payload.citations || [],
                     web_sources: payload.web_sources || [],
+                    source_mode: payload.source_mode || payload.generation_metadata?.source_mode || null,
+                    used_web_fallback: Boolean(
+                      payload.used_web_fallback || payload.generation_metadata?.used_web_fallback
+                    ),
                     generation_status: payload.generation_status || "unverified",
                     generation_metadata: payload.generation_metadata || null,
                   }
@@ -405,6 +415,9 @@ export function ChatArea() {
                 const isUser = msg.role === "user";
                 const isStreamingThis =
                   isGenerating && msg.role === "assistant" && msg.id === activeAsstMsgId && !msg.content;
+                const sourceMode = !isUser && !isStreamingThis ? resolveMessageSourceMode(msg) : null;
+                const sourceMeta = sourceMode ? SOURCE_ATTRIBUTION_META[sourceMode] : null;
+                const webSources = !isUser ? resolveMessageWebSources(msg) : [];
 
                 return (
                   <div
@@ -433,17 +446,54 @@ export function ChatArea() {
                           : "bg-white dark:bg-slate-950/80 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-tl-none"
                         }`}
                     >
-                      <div className="flex items-center justify-between space-x-3 mb-1 text-[10px] text-slate-500 dark:text-slate-400">
-                        <span className="font-semibold uppercase tracking-wider">
-                          {isUser ? "You" : "AI Tutor"}
-                        </span>
-                        <span>
+                      <div className="flex items-center justify-between gap-2 mb-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          <span className="font-semibold uppercase tracking-wider">
+                            {isUser ? "You" : "AI Tutor"}
+                          </span>
+                          {sourceMode && sourceMeta && (
+                            <span
+                              data-testid={`source-badge-${sourceMode}`}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium border ${
+                                sourceMode === "web"
+                                  ? "bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200/80 dark:border-amber-800/60"
+                                  : sourceMode === "hybrid"
+                                    ? "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-800/60"
+                                    : "bg-brand-50 dark:bg-brand-950/40 text-brand-700 dark:text-brand-300 border-brand-200/80 dark:border-brand-800/60"
+                              }`}
+                            >
+                              {sourceMode === "document" ? (
+                                <FileText className="w-2.5 h-2.5 shrink-0" />
+                              ) : (
+                                <Globe className="w-2.5 h-2.5 shrink-0" />
+                              )}
+                              <span>{sourceMeta.badge}</span>
+                            </span>
+                          )}
+                        </div>
+                        <span className="shrink-0">
                           {new Date(msg.created_at).toLocaleTimeString([], {
                             hour: "2-digit",
                             minute: "2-digit",
                           })}
                         </span>
                       </div>
+
+                      {/* Explicit Web / Hybrid Provenance Notice */}
+                      {!isUser && !isStreamingThis && sourceMeta?.notice && (
+                        <div
+                          role="note"
+                          data-testid={`source-notice-${sourceMode}`}
+                          className={`mb-2.5 px-2.5 py-2 rounded-lg border text-[11px] leading-snug flex items-start gap-2 ${
+                            sourceMode === "web"
+                              ? "bg-amber-50/80 dark:bg-amber-950/30 border-amber-200/90 dark:border-amber-800/60 text-amber-900 dark:text-amber-200"
+                              : "bg-indigo-50/80 dark:bg-indigo-950/30 border-indigo-200/90 dark:border-indigo-800/60 text-indigo-900 dark:text-indigo-200"
+                          }`}
+                        >
+                          <Globe className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{sourceMeta.notice}</span>
+                        </div>
+                      )}
 
                       {/* Content */}
                       {isStreamingThis ? (
@@ -489,10 +539,6 @@ export function ChatArea() {
                         const bottomCitations = deduplicated.filter(
                           (c) => !inlineCitationKeys.has(getCitationKey(c))
                         );
-                        const webSources: WebCitation[] =
-                          msg.web_sources && msg.web_sources.length > 0
-                            ? msg.web_sources
-                            : msg.generation_metadata?.web_sources || [];
 
                         if (bottomCitations.length === 0 && webSources.length === 0) return null;
 
@@ -541,40 +587,32 @@ export function ChatArea() {
 
                             {/* Web Sources Panel */}
                             {webSources.length > 0 && (
-                              <div className="space-y-1.5">
-                                <div className="flex items-center space-x-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-600 dark:text-amber-400">
-                                  <ExternalLink className="w-3 h-3" />
+                              <div className="space-y-1.5" data-testid="web-sources-section">
+                                <div className="flex items-center space-x-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                                  <Globe className="w-3 h-3" />
                                   <span>Web Sources ({webSources.length})</span>
                                 </div>
-                                <div className="flex flex-wrap gap-1.5">
+                                <ul className="space-y-1">
                                   {webSources.map((ws, idx) => (
-                                    <span
-                                      key={`web-${ws.url}-${idx}`}
-                                      className="relative inline-flex group"
-                                    >
+                                    <li key={ws.source_id || `web-${ws.url}-${idx}`}>
                                       <a
                                         href={ws.url}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         aria-label={`${ws.title} — ${ws.domain}`}
-                                        className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-amber-50/80 hover:bg-amber-100 dark:bg-amber-950/30 dark:hover:bg-amber-900/50 border border-amber-200/80 dark:border-amber-800/50 text-[11px] font-medium text-amber-800 dark:text-amber-300 transition-all focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500"
+                                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-50/80 hover:bg-amber-100/90 dark:bg-amber-950/30 dark:hover:bg-amber-900/50 border border-amber-200/80 dark:border-amber-800/50 text-[11px] text-amber-950 dark:text-amber-200 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500"
                                       >
-                                        <span aria-hidden="true">🌐</span>
-                                        <span className="font-mono max-w-[120px] truncate">{ws.domain}</span>
-                                      </a>
-                                      <span
-                                        role="tooltip"
-                                        className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 hidden group-hover:flex group-focus-within:flex flex-col items-center z-30"
-                                      >
-                                        <span className="bg-slate-900/95 dark:bg-slate-950/95 text-slate-100 border border-slate-700/80 rounded-md px-2.5 py-1.5 shadow-lg text-[10px] whitespace-nowrap leading-tight">
-                                          <span className="block font-semibold text-white max-w-[260px] truncate">{ws.title || ws.domain}</span>
-                                          <span className="block text-amber-400 text-[9px] mt-0.5 font-medium">{ws.domain}</span>
+                                        <span className="flex items-center gap-1.5 min-w-0">
+                                          <ExternalLink className="w-3 h-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                                          <span className="font-medium truncate">{ws.title || ws.domain}</span>
                                         </span>
-                                        <span className="w-1.5 h-1.5 -mt-0.5 bg-slate-900/95 border-r border-b border-slate-700/80 rotate-45" />
-                                      </span>
-                                    </span>
+                                        <span className="font-mono text-[10px] text-amber-700 dark:text-amber-400 shrink-0">
+                                          {ws.domain}
+                                        </span>
+                                      </a>
+                                    </li>
                                   ))}
-                                </div>
+                                </ul>
                               </div>
                             )}
                           </div>

@@ -291,9 +291,31 @@ async def stream_generation_lifecycle(
                         except Exception:
                             generation_metadata = None
                     if generation_metadata and isinstance(generation_metadata.get("web_sources"), list):
-                        web_sources = generation_metadata["web_sources"]
+                        from app.rag.citation_service import sanitize_web_sources
+                        web_sources = sanitize_web_sources(generation_metadata["web_sources"])
+                        generation_metadata = {**generation_metadata, "web_sources": web_sources}
 
                 # Map terminal event name distinctly
+                used_web_fallback = bool(
+                    web_sources
+                    or (generation_metadata and generation_metadata.get("used_web_fallback") is True)
+                    or (generation_metadata and generation_metadata.get("source_mode") == "web")
+                )
+                raw_source_mode = (
+                    generation_metadata.get("source_mode")
+                    if generation_metadata and isinstance(generation_metadata.get("source_mode"), str)
+                    else None
+                )
+                if raw_source_mode in ("document", "web", "hybrid"):
+                    source_mode: str | None = raw_source_mode
+                elif citations and web_sources:
+                    source_mode = "hybrid"
+                elif used_web_fallback:
+                    source_mode = "web"
+                elif citations:
+                    source_mode = "document"
+                else:
+                    source_mode = None
                 solver_meta = (
                     generation_metadata.get("solver")
                     if generation_metadata and isinstance(generation_metadata.get("solver"), dict)
@@ -312,11 +334,12 @@ async def stream_generation_lifecycle(
                         "message_id": str(asst_msg_id) if asst_msg_id else None,
                         "content": msg_content,
                         "citations": citations,
+                        "web_sources": web_sources,
+                        "used_web_fallback": used_web_fallback,
                         "generation_status": generation_status,
                     }
-                    if web_sources:
-                        payload["web_sources"] = web_sources
-                        payload["used_web_fallback"] = True
+                    if source_mode is not None:
+                        payload["source_mode"] = source_mode
                     if solver_meta is not None:
                         payload["solver"] = solver_meta
                     if summary_meta is not None:
@@ -331,11 +354,12 @@ async def stream_generation_lifecycle(
                         "message_id": str(asst_msg_id) if asst_msg_id else None,
                         "content": msg_content,
                         "citations": citations,
+                        "web_sources": web_sources,
+                        "used_web_fallback": used_web_fallback,
                         "generation_status": "incomplete",
                     }
-                    if web_sources:
-                        payload["web_sources"] = web_sources
-                        payload["used_web_fallback"] = True
+                    if source_mode is not None:
+                        payload["source_mode"] = source_mode
                     if solver_meta is not None:
                         payload["solver"] = solver_meta
                     if summary_meta is not None:
@@ -350,11 +374,12 @@ async def stream_generation_lifecycle(
                         "message_id": str(asst_msg_id) if asst_msg_id else None,
                         "content": msg_content,
                         "citations": citations,
+                        "web_sources": web_sources,
+                        "used_web_fallback": used_web_fallback,
                         "generation_status": "interrupted",
                     }
-                    if web_sources:
-                        payload["web_sources"] = web_sources
-                        payload["used_web_fallback"] = True
+                    if source_mode is not None:
+                        payload["source_mode"] = source_mode
                     if solver_meta is not None:
                         payload["solver"] = solver_meta
                     if summary_meta is not None:

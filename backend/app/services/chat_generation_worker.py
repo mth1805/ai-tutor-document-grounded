@@ -291,7 +291,16 @@ class ChatGenerationWorker:
                             citations = [item.model_dump(mode="json") for item in citations_out]
                         if snapshot.generation_path == "web_fallback":
                             citations = []
+                            metadata["source_mode"] = "web"
+                            metadata["used_web_fallback"] = True
+                            metadata["fallback_reason"] = (
+                                (getattr(snapshot, "routing_decisions", None) or {}).get("fallback_reason")
+                                or "insufficient_document_evidence"
+                            )
                             metadata["web_sources"] = _safe_web_sources(snapshot.web_results)
+                        else:
+                            metadata["source_mode"] = "document"
+                            metadata["used_web_fallback"] = False
                     elif terminal_state == "incomplete":
                         partial_text = raw_text.strip()
                         if partial_text:
@@ -309,7 +318,16 @@ class ChatGenerationWorker:
                                 citations = [item.model_dump(mode="json") for item in citations_out]
                             if snapshot.generation_path == "web_fallback":
                                 citations = []
+                                metadata["source_mode"] = "web"
+                                metadata["used_web_fallback"] = True
+                                metadata["fallback_reason"] = (
+                                    (getattr(snapshot, "routing_decisions", None) or {}).get("fallback_reason")
+                                    or "insufficient_document_evidence"
+                                )
                                 metadata["web_sources"] = _safe_web_sources(snapshot.web_results)
+                            else:
+                                metadata["source_mode"] = "document"
+                                metadata["used_web_fallback"] = False
                         else:
                             content = "The response was cut short. Please ask again for a shorter response."
                     elif terminal_state == "interrupted":
@@ -329,7 +347,16 @@ class ChatGenerationWorker:
                                 citations = [item.model_dump(mode="json") for item in citations_out]
                             if snapshot.generation_path == "web_fallback":
                                 citations = []
+                                metadata["source_mode"] = "web"
+                                metadata["used_web_fallback"] = True
+                                metadata["fallback_reason"] = (
+                                    (getattr(snapshot, "routing_decisions", None) or {}).get("fallback_reason")
+                                    or "insufficient_document_evidence"
+                                )
                                 metadata["web_sources"] = _safe_web_sources(snapshot.web_results)
+                            else:
+                                metadata["source_mode"] = "document"
+                                metadata["used_web_fallback"] = False
                         else:
                             content = "The response was interrupted before completion. Please try again."
                     elif terminal_state == "blocked":
@@ -1282,25 +1309,10 @@ def _snapshot_sources(snapshot: GenerationContextSnapshot) -> list[SourceEvidenc
     ) for item in records]
 
 
-def _safe_web_sources(results: list[dict[str, Any]]) -> list[dict[str, str]]:
-    from app.rag.citation_service import WebCitation
+def _safe_web_sources(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from app.rag.citation_service import sanitize_web_sources
 
-    safe: list[dict[str, str]] = []
-    seen_urls: set[str] = set()
-    for item in results:
-        if not isinstance(item, dict):
-            continue
-        url = item.get("url")
-        if not isinstance(url, str) or not url.strip() or url in seen_urls:
-            continue
-        seen_urls.add(url)
-        raw = {
-            "title": str(item.get("title") or "")[:300],
-            "url": url[:2000],
-            "snippet": str(item.get("snippet") if item.get("snippet") is not None else item.get("content") or "")[:1000],
-        }
-        safe.append(WebCitation.from_raw(raw).to_dict())
-    return safe
+    return sanitize_web_sources(results)
 
 
 def _response_language(request: str) -> str | None:

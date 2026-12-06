@@ -94,11 +94,13 @@ class TavilyWebSearchProvider(WebSearchProvider):
             logger.error("[Tavily] Unexpected error: %s", type(exc).__name__)
             raise WebSearchError(f"Tavily search failed: {type(exc).__name__}") from exc
 
+        from app.rag.citation_service import sanitize_web_url
+
         results: List[WebSearchResult] = []
         for item in raw_results:
-            url = (item.get("url") or "").strip()
-            if not url or not url.startswith(("http://", "https://")):
-                continue  # Skip malformed / non-HTTP results
+            url = sanitize_web_url(item.get("url"))
+            if not url:
+                continue  # Skip malformed / non-HTTP / unsafe URLs
             title = (item.get("title") or "").strip()
             content = (item.get("content") or item.get("snippet") or "").strip()
             domain = _derive_domain(url)
