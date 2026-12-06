@@ -39,7 +39,7 @@ AI Tutor lets users upload study materials and ask questions in natural language
 flowchart TD
     U[User: upload / ask a question] --> FE[Next.js UI]
     FE --> API[FastAPI + Auth / Workspace Isolation]
-    API --> ING[Async ingestion: parsing, OCR, OMML, chunking]
+    API --> ING[Async ingestion: parsing, OCR, chunking]
     ING --> EMB[BGE-M3: 1024-dimensional embeddings]
     EMB --> DB[(Supabase PostgreSQL + pgvector)]
     API --> Q[Document-aware query routing]
